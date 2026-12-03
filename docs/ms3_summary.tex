@@ -44,7 +44,7 @@
 % the margin (MS2 point E7).
 \newcommand{\code}{\path}
 % A point of section 1: its own heading line, then the text.
-\newcommand{\point}[1]{\par\addvspace{1.5ex}{\bfseries\color{hslu}#1}\par\nopagebreak}
+\newcommand{\point}[1]{\par\addvspace{1.2ex}{\bfseries\color{hslu}#1}\par\nopagebreak}
 % A review point: label and title, then status and commits on a line of their own.
 \newcommand{\badge}[2]{{\fboxsep=1.6pt\colorbox{#1}{\color{white}\scriptsize\bfseries\enspace#2\enspace}}}
 \newcommand{\changed}{\badge{ok}{CHANGED}}
@@ -66,7 +66,7 @@
 \url{https://zayden16.github.io/hslu-mlops-hs-26/}\par}
 \vspace{0.8ex}
 {\color{hslu}\hrule height 1pt}
-\vspace{1.6ex}
+\vspace{0.9ex}
 
 {\fboxsep=6pt\colorbox{wash}{\parbox{\dimexpr\linewidth-2\fboxsep}{\small
 \textbf{Terms.} A \emph{cell-hour} is one H3 hexagon (about 180\,km) in one UTC hour. It is
@@ -118,6 +118,10 @@ Climatology is the harder baseline. It is still ahead on the transitions-only sl
 two busiest interference regions. Its recall on onsets is the same as the model's (0.39 against
 0.38). Persistence has 0 there.
 
+One caveat: I chose the new features by comparing variants on the test part, so 0.666 is
+somewhat optimistic. For MS4 I will choose on validation and report on weeks collected after
+03.12.
+
 \point{Same rows, same result}
 The seed and the thread count are fixed. A run on my laptop and the run on GitHub Actions, on
 the same feature build, give identical metrics.
@@ -127,9 +131,7 @@ I moved capture away from GitHub Actions because it drops scheduled runs, and a 
 the feed cannot be downloaded later. A missed weekly retrain only leaves the production model one
 week older, and I can start the run by hand.
 
-In return the run history is public, which Railway's cron history is not. The workflow reads the
-feature store through a read-only Postgres role and reaches MLflow with a login kept in GitHub
-Secrets.
+In return the run history is public, which Railway's cron history is not.
 
 \point{What it cost me}
 \begin{itemize}[itemsep=0.5ex]
@@ -147,9 +149,9 @@ Secrets.
 Anyone can open \url{https://zayden16.github.io/hslu-mlops-hs-26/} and see the current 6\,h
 forecast on a chart, with the model version behind it. No login is needed.
 
-\code{skyjam-predict} loads \code{models:/skyjam@production}, builds the features of the newest
-captured hour with the code that builds the training table, and scores every observed cell.
-\code{.github/workflows/forecast.yml} runs it every hour and rebuilds the page.
+\code{skyjam-predict} loads \code{models:/skyjam@production} and scores the newest captured hour
+with the feature code of the training table. \code{.github/workflows/forecast.yml} runs it
+every hour and rebuilds the page.
 
 It is a first look at MS4. The forecasts are not stored yet, so nothing checks later how they
 turned out.
@@ -157,8 +159,7 @@ turned out.
 \point{Look first at}
 \begin{itemize}[itemsep=0.3ex]
 \item the live forecast page (link above)
-\item \code{src/skyjam/training/train.py}
-\item \code{tests/test_training.py}
+\item \code{src/skyjam/training/train.py} and \code{tests/test_training.py}
 \item the retrain run pages under \emph{Actions}: metrics, regions, lineage, feature builds
 \item the README section \emph{Training pipeline}
 \end{itemize}

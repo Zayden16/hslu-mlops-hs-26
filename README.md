@@ -228,6 +228,10 @@ The model beats persistence by 0.36 overall (the proposal asked for 0.10). Clima
 is the harder baseline and is still ahead on the transitions-only slice. A local run
 and the GitHub Actions run on the same feature build give the same numbers.
 
+One caveat: the feature set was chosen by comparing variants on this test part, so the
+model's numbers are somewhat optimistic. The weeks collected after 03.12. are untouched
+and will be the next test.
+
 **Retraining** is a GitHub Actions workflow, unlike capture. A dropped hourly sweep is
 lost for good; a dropped weekly retrain only leaves the production model a week older,
 and the run history is public. Each run page lists the test metrics, the lineage of the
