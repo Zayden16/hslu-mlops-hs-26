@@ -330,6 +330,14 @@ def run(
                 "cell_degraded_share_threshold": CELL_DEGRADED_SHARE_THRESHOLD,
             }
         )
+        # The model is logged before the metrics. MLflow 3 attaches a run's
+        # metrics to its logged model; logging the model last makes the client
+        # send every metric a second time, which the 3.3 server rejects as
+        # duplicate rows.
+        sample = design_matrix(test.head(5), columns)
+        info = mlflow.lightgbm.log_model(
+            model, name="model", signature=infer_signature(sample, model_score(test.head(5)))
+        )
         flat = {
             f"test_{row.slice}_{metric}_{row.predictor}": getattr(row, metric)
             for row in metrics.itertuples(index=False)
@@ -362,10 +370,6 @@ def run(
                          "summary.md"):
                 mlflow.log_artifact(str(out / name), artifact_path="evaluation")
 
-        sample = design_matrix(test.head(5), columns)
-        info = mlflow.lightgbm.log_model(
-            model, name="model", signature=infer_signature(sample, model_score(test.head(5)))
-        )
         version = None
         if do_register:
             registered = mlflow.register_model(info.model_uri, MODEL_NAME)
