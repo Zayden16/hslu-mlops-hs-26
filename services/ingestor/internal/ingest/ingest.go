@@ -3,6 +3,7 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -51,7 +52,8 @@ func SlotStart(t time.Time) time.Time {
 //
 // A failure at one point never aborts the sweep: the regions are independent
 // and a lost disc is better than a lost hour, since missed hours can never be
-// recovered from the source.
+// recovered from the source. The one exception is an exhausted daily quota,
+// after which every remaining point is certain to fail too.
 func (in *Ingestor) RunOnce(ctx context.Context) (Result, error) {
 	started := time.Now().UTC()
 	slot := SlotStart(started)
@@ -87,11 +89,16 @@ func (in *Ingestor) RunOnce(ctx context.Context) (Result, error) {
 
 		snap, err := in.Client.FetchPoint(ctx, p.Lat, p.Lon, p.RadiusNM)
 		if err != nil {
-			in.Logger.Error("poll failed, continuing",
-				"point", p.Name, "err", err)
 			if res.FirstError == nil {
 				res.FirstError = err
 			}
+			if errors.Is(err, adsb.ErrQuotaExhausted) {
+				in.Logger.Error("daily quota exhausted, ending the sweep early",
+					"point", p.Name, "err", err)
+				break
+			}
+			in.Logger.Error("poll failed, continuing",
+				"point", p.Name, "err", err)
 			continue
 		}
 		res.Succeeded++

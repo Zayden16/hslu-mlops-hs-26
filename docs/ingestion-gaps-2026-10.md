@@ -105,7 +105,11 @@ environment load". Hourly sweeps stay under the quota either way.
 - **Bug (fixed 2026-11-08, `2f2b658`):** the final writes now use a separate
   short timeout, so a timed-out sweep is recorded as `failed`. Migration
   `002_close_stale_runs.sql` marked the 112 stuck rows `abandoned`.
-- **Robustness:** read `x-ratelimit-remaining` and stop retrying once the daily
-  quota is used up, instead of spending 20 minutes on certain failures.
-- **Monitoring:** alert when the latest complete slot falls more than 2 hours
-  behind.
+- **Robustness (done 2026-12-03):** on a 429 the client reads
+  `x-ratelimit-remaining` and `x-ratelimit-reset`. Remaining 0 with a reset
+  more than five minutes away means the daily quota is used up: the request is
+  not retried and the sweep ends at that point, instead of spending 20 minutes
+  on certain failures. A burst limit, which resets within seconds, is still
+  retried.
+- **Monitoring (done 2026-11-09, `f2e1f65`):** the features cron alerts when
+  the latest captured slot is more than 2 hours old.

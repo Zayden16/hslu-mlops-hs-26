@@ -8,15 +8,43 @@ package adsb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
+	"strconv"
 	"time"
 )
 
 // retryableStatus are responses worth retrying rather than losing the sweep.
 // The public endpoint returns 429 when polled too aggressively.
 var retryableStatus = map[int]bool{429: true, 500: true, 502: true, 503: true, 504: true}
+
+// ErrQuotaExhausted means the feed's daily request quota is used up. Every
+// further request before the reset is certain to fail, so nothing retries it.
+var ErrQuotaExhausted = errors.New("daily request quota exhausted")
+
+// quotaResetHorizon separates the two reasons for a 429. A burst limit resets
+// within a minute and is worth waiting out. The daily quota resets at 00:00
+// UTC, usually hours away, far beyond anything the retries could wait for.
+const quotaResetHorizon = 5 * time.Minute
+
+// quotaExhausted reads the feed's rate-limit headers (x-ratelimit-remaining
+// and x-ratelimit-reset, the latter in seconds) from a 429 response. It only
+// reports exhaustion when both headers are present and say so; anything else
+// is treated as a transient limit and retried as before.
+func quotaExhausted(h http.Header) (time.Duration, bool) {
+	remaining, err := strconv.Atoi(h.Get("X-Ratelimit-Remaining"))
+	if err != nil || remaining > 0 {
+		return 0, false
+	}
+	seconds, err := strconv.Atoi(h.Get("X-Ratelimit-Reset"))
+	if err != nil {
+		return 0, false
+	}
+	reset := time.Duration(seconds) * time.Second
+	return reset, reset > quotaResetHorizon
+}
 
 // Aircraft is one aircraft as reported by the feed.
 //
@@ -101,12 +129,12 @@ func (c *Client) FetchPoint(ctx context.Context, lat, lon float64, radiusNM int)
 	var lastErr error
 	for attempt := 0; attempt < c.MaxRetries; attempt++ {
 		if attempt > 0 {
-			// The feed is rate-limited by nginx with no Retry-After header
-			// and no quota headers, and the limit is documented as "dynamic
-			// based on environment load". Measured behaviour: a burst is cut
-			// off after 2-3 requests and recovers after ~15s. So the first
-			// retry already waits longer than that recovery window instead of
-			// starting at 3s, which just burned an attempt.
+			// The feed is rate-limited by nginx with no Retry-After header,
+			// and the limit is documented as "dynamic based on environment
+			// load". Measured behaviour: a burst is cut off after 2-3
+			// requests and recovers after ~15s. So the first retry already
+			// waits longer than that recovery window instead of starting at
+			// 3s, which just burned an attempt.
 			base := c.BaseBackoff
 			if base <= 0 {
 				base = 16 * time.Second
@@ -136,6 +164,11 @@ func (c *Client) FetchPoint(ctx context.Context, lat, lon float64, radiusNM int)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// Neither is a used-up daily quota: in October 2026 the retries kept
+		// going against it for 20 minutes per sweep.
+		if errors.Is(err, ErrQuotaExhausted) {
+			return nil, err
+		}
 		lastErr = err
 	}
 	return nil, fmt.Errorf("after %d attempts: %w", c.MaxRetries, lastErr)
@@ -155,6 +188,11 @@ func (c *Client) fetchOnce(ctx context.Context, url string, lat, lon float64, ra
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if reset, exhausted := quotaExhausted(resp.Header); exhausted {
+			return nil, fmt.Errorf("%w, resets in %s", ErrQuotaExhausted, reset.Round(time.Minute))
+		}
+	}
 	if retryableStatus[resp.StatusCode] {
 		return nil, fmt.Errorf("retryable status %d for %g,%g", resp.StatusCode, lat, lon)
 	}

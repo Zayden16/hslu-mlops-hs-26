@@ -3,6 +3,7 @@ package adsb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -96,6 +97,57 @@ func TestRetriesTransientStatus(t *testing.T) {
 	}
 	if calls < 2 {
 		t.Fatalf("expected a retry, got %d calls", calls)
+	}
+}
+
+// With the daily quota used up, the feed answers 429 with remaining 0 and a
+// reset hours away. Retrying that only burns the sweep's time budget.
+func TestExhaustedDailyQuotaIsNotRetried(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("x-ratelimit-limit", "500, 500;w=86400")
+		w.Header().Set("x-ratelimit-remaining", "0")
+		w.Header().Set("x-ratelimit-reset", "24506")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "test", 5*time.Second, 4)
+	c.BaseBackoff = 20 * time.Millisecond
+	_, err := c.FetchPoint(context.Background(), 1, 2, 250)
+
+	if !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("err = %v, want ErrQuotaExhausted", err)
+	}
+	if calls != 1 {
+		t.Fatalf("made %d requests, want 1", calls)
+	}
+}
+
+// A burst limit also reports remaining 0, but it resets within seconds. That
+// one must still be waited out, or every busy minute would cost a disc.
+func TestBurstLimitWithShortResetIsStillRetried(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls < 2 {
+			w.Header().Set("x-ratelimit-remaining", "0")
+			w.Header().Set("x-ratelimit-reset", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"now":1,"ac":[]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "test", 5*time.Second, 4)
+	c.BaseBackoff = 20 * time.Millisecond
+	if _, err := c.FetchPoint(context.Background(), 1, 2, 250); err != nil {
+		t.Fatalf("expected success after retry, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("made %d requests, want 2", calls)
 	}
 }
 

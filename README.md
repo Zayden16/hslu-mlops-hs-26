@@ -166,13 +166,15 @@ stays stale.
 
 ### The feed is rate-limited
 
-`api.adsb.lol` limits via nginx with no `Retry-After` and no quota headers, and documents
-the limit as *dynamic based on environment load*. Measured: a burst is cut off after 2-3
+`api.adsb.lol` limits via nginx with no `Retry-After`, and documents the limit as
+*dynamic based on environment load*. Measured: a burst is cut off after 2-3
 requests and recovers after ~15 s. At the original 2 s spacing only 10-12 of 18 discs
 completed per sweep; at 12 s spacing with a 16 s base backoff a sweep returns 18/18.
 On top of that there is a **500 requests/day** per-IP quota: 30-minute sweeps (864
 requests/day) exhausted it every afternoon in October, so sweeps are now hourly
-(see [`docs/ingestion-gaps-2026-10.md`](docs/ingestion-gaps-2026-10.md)).
+(see [`docs/ingestion-gaps-2026-10.md`](docs/ingestion-gaps-2026-10.md)). The feed
+reports the quota in `x-ratelimit-remaining` and `x-ratelimit-reset`; once it is used
+up the ingestor stops retrying and ends the sweep instead of waiting out its deadline.
 
 ### Feature store: `cell_hourly_features`
 

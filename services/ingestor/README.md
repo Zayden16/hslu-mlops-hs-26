@@ -24,11 +24,16 @@ impossible to honour.
 
 ## Rate limiting
 
-The feed is limited by nginx with no `Retry-After` and no quota headers, and
-the limit is documented as "dynamic based on environment load". Measured:
-a burst is cut off after 2-3 requests and recovers after ~15 s. Hence a 12 s
-default gap between discs and a 16 s base retry backoff. At 2 s spacing only
-10-12 of 18 discs completed; at 12 s a full sweep returns 18/18 in ~7-8 min.
+The feed is limited by nginx with no `Retry-After`, and the limit is
+documented as "dynamic based on environment load". Measured: a burst is cut
+off after 2-3 requests and recovers after ~15 s. Hence a 12 s default gap
+between discs and a 16 s base retry backoff. At 2 s spacing only 10-12 of 18
+discs completed; at 12 s a full sweep returns 18/18 in ~7-8 min.
+
+There is also a daily quota of 500 requests, reported in
+`x-ratelimit-remaining` and `x-ratelimit-reset` (seconds). A 429 with
+remaining 0 and a reset more than five minutes away is not retried, and the
+sweep ends there: every further request before the reset would fail too.
 
 ## Configuration
 
