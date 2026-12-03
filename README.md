@@ -17,9 +17,11 @@ history**, which is why a Go service polls the feed continuously from MS1 onward
 | --- | --- |
 | Proposal (MS1) | [`docs/proposal.pdf`](docs/proposal.pdf) |
 | MS2 summary | [`docs/ms2_summary.pdf`](docs/ms2_summary.pdf) |
+| MS3 summary | [`docs/ms3_summary.pdf`](docs/ms3_summary.pdf) |
+| Retrain runs | [Actions · retrain](https://github.com/Zayden16/hslu-mlops-hs-26/actions/workflows/retrain.yml) |
 | Live URL | _by MS4_ |
 | Video pitch | _by MS4_ |
-| Status | MS2 · hourly capture (Go) and hourly feature build (Python) both run on Railway, writing to Postgres; training and inference are MS3/MS4 |
+| Status | MS3 · capture (Go) and feature build (Python) run hourly on Railway; training runs weekly on GitHub Actions and registers the model in MLflow on Railway; inference and serving are MS4 |
 
 ## Clone and run
 
@@ -27,7 +29,7 @@ history**, which is why a Go service polls the feed continuously from MS1 onward
 git clone https://github.com/Zayden16/hslu-mlops-hs-26.git
 cd hslu-mlops-hs-26
 uv sync --locked --all-extras        # pinned via uv.lock
-uv run pytest                        # 48 tests (8 need TEST_DATABASE_URL, else skipped)
+uv run pytest                        # 83 tests (13 need TEST_DATABASE_URL, else skipped)
 cp .env.example .env
 ```
 
@@ -47,15 +49,31 @@ uv run skyjam-features --no-store --out features.parquet   # local copy only
 docker build -t skyjam-features . && docker run -e DATABASE_URL skyjam-features
 ```
 
-Training reads the table with `skyjam.common.db.read_features(engine)`.
+Training (what the weekly `retrain` workflow runs):
+
+```bash
+export DATABASE_URL=postgres://...         # a read-only role is enough
+export MLFLOW_TRACKING_URI=https://...     # plus MLFLOW_TRACKING_USERNAME / _PASSWORD
+uv run skyjam-train                        # train on the current feature build, register if it earns it
+uv run skyjam-train --no-register          # track the run, leave the registry alone
+uv run skyjam-train --max-slot 2026-11-30T00:00+00:00
+uv run skyjam-train --features-parquet features-20261203T162947Z.parquet --no-register
+```
+
+Without `MLFLOW_TRACKING_URI` the run is tracked in a local `./mlruns`. The last line
+replays a training set that an earlier run uploaded to MLflow.
 
 Deploying (Railway CLI). Each service must be uploaded from its own root, otherwise
 the root `railway.json` (Python image, cron) is applied to the Go service:
 
 ```bash
+railway variable set SKYJAM_GIT_SHA=$(git rev-parse HEAD) --service features --skip-deploys
 railway up --service features --detach                                   # repo root: Python image
 railway up services/ingestor --path-as-root --service ingestor --detach  # Go image
 ```
+
+`SKYJAM_GIT_SHA` is what the feature build writes into `feature_runs.code_sha`, because
+a `railway up` upload carries no git metadata.
 
 The `features` cron (`20 * * * *`, start command `skyjam-features`, restart `NEVER`)
 is set in the Railway environment config, mirrored in `railway.json` for reference.
@@ -83,7 +101,7 @@ Rebuild the milestone PDFs (needs pandoc, xelatex, npx): `./docs/build.sh`
 | --- | --- | --- | --- |
 | Ingest | Go service on Railway, hourly (`:00`) | poll 18 ADS-B discs, capture **unfiltered** observations to Postgres `observations` | **running** |
 | Feature | Railway cron `20 * * * *` (Python, root `Dockerfile` + `railway.json`) | raw -> H3 cell-hours -> lags, rolling, neighbour-cell features, 6 h target -> `cell_hourly_features`, audit row in `feature_runs` | **running** |
-| Training | weekly + on drift | read features, chronological split, train vs. two baselines, track in MLflow, register best | MS3 |
+| Training | GitHub Actions, Mondays 03:17 UTC + manual (`.github/workflows/retrain.yml`) | freeze one feature build, chronological split, LightGBM vs. two baselines, track in MLflow, register and promote if it earns it | **running** |
 | Inference | hourly batch (Python) | load the Production model, score live cells, write forecasts to Postgres | MS4 |
 | Serving | always on (Go + Astro) | Go JSON API over the forecast table, Astro map frontend | MS4 |
 
@@ -154,15 +172,18 @@ requests/day) exhausted it every afternoon in October, so sweeps are now hourly
 One row per (H3 res-2 cell, UTC hour) that was observed with at least 5 cruise aircraft
 and whose state 6 h later was also observed. Rebuilt every hour from raw by
 `skyjam-features`; every build is logged in `feature_runs` (`run_id`, `feature_version`,
-slot range, row count, positive rate).
+slot range, row count, positive rate, `code_sha` of the build's commit and
+`raw_last_slot`, the newest raw hour it read).
 
 | Group | Columns | Definition (all computed from slots ≤ t) |
 | --- | --- | --- |
 | Keys | `h3_cell`, `slot_start` | cell id, start of the UTC hour |
 | Current state | `aircraft_count`, `degraded_share`, `median_nic`, `p25_nic`, `mean_nac_p`, `is_degraded` | each aircraft counted once per hour at its worst NIC; `is_degraded` = share ≥ 0.30 |
 | Own lags | `degraded_share_lag_{1,2,3,6,12,24,168}h`, `is_degraded_lag_…` | value exactly *k* hours earlier on a gap-free grid; NaN if that hour was not observed |
-| Rolling | `degraded_share_mean_{6,24}h`, `aircraft_count_mean_24h` | mean over the previous window, **excluding** hour t |
-| Neighbours | `nbr_observed`, `nbr_degraded_share_{mean,max}`, `nbr_degraded_count`, `nbr_degraded_share_mean_lag_{1,3,6}h`, `nbr_degraded_share_delta_3h` | the 6 adjacent cells in the same hour; unobserved neighbours are ignored, never counted as clean |
+| Rolling | `degraded_share_mean_{6,24,168}h`, `is_degraded_mean_168h`, `aircraft_count_mean_24h` | mean over the previous window, **excluding** hour t |
+| Target-hour history | `is_degraded_at_target_hour_7d`, `degraded_share_at_target_hour_7d` | mean state of the cell at the hour of day that is being predicted, on the 7 previous days (lags 18, 42, … 162 h) |
+| Neighbours | `nbr_observed`, `nbr_degraded_share_{mean,max}`, `nbr_degraded_count`, `nbr_degraded_share_mean_lag_{1,3,6}h`, `nbr_degraded_share_delta_3h`, `nbr_thin_count` | the 6 adjacent cells in the same hour; unobserved neighbours are ignored, never counted as clean; `nbr_thin_count` counts neighbours that had traffic below the floor |
+| Position | `cell_lat`, `cell_lon` | centre of the H3 cell |
 | Calendar | `hour_utc`, `day_of_week` | from `slot_start` |
 | Target | `target_is_degraded` | `is_degraded` of the same cell at t + 6 h. Not a feature |
 | Lineage | `feature_version`, `feature_run_id` | which code and which build produced the row |
@@ -172,72 +193,69 @@ binary target, every share within [0, 1], no row below the traffic floor, and a 
 positive rate. A failing build exits non-zero (shown as a failed cron run on Railway)
 and the previous table stays in place.
 
-## Course requirements
+### Training pipeline: `skyjam-train`
 
-- **Format:** individual project, public GitHub repo, kept reachable all semester.
-- **Data:** dynamic/live sources only (crypto, weather, SBB delays, …) — no static datasets.
-- **Stack:** GitHub, Docker, MLflow or W&B, GitHub Actions or Airflow.
-- **Deployment:** cloud deployment is mandatory (GCP / AWS / Hugging Face). USD 50 GCP credits available for students.
-- **Grading focus:** the pipeline, not model accuracy. A fully automated pipeline at 60% beats a manual notebook at 99%.
+| Step | What happens | Code |
+| --- | --- | --- |
+| Freeze | reads one feature build; the exact rows are uploaded to MLflow as Parquet, and the run is tagged with `feature_run_id`, `feature_version`, the build's `code_sha` and `raw_last_slot`, the training commit and a sha256 of the file | `training/train.py`, `common/db.py` |
+| Split | 70 / 15 / 15 by time; each part ends 6 h before the next starts, so no training label is a state that validation sees as a feature | `training/split.py` |
+| Baselines | persistence (current state) and climatology (rate per cell and hour of day, from training rows only) | `training/baselines.py` |
+| Model | one LightGBM, fixed seed and thread count, boosting stopped on validation | `training/train.py` |
+| Evaluate | PR-AUC, recall, precision on the test part: overall, on transitions, on currently clean cells, per region, afternoon vs. other hours | `training/evaluate.py` |
+| Register | registered as `skyjam` only if test PR-AUC beats both baselines; alias `production` moves only if it is at least as good as the current production model on the same test rows | `training/train.py` |
 
-## Milestones and deadlines
+First registered model (version 1, [retrain run 47152037080](https://github.com/Zayden16/hslu-mlops-hs-26/actions/runs/47152037080),
+feature build `features-20261203T162947Z`, test part 19.11. to 03.12.), PR-AUC:
 
-| Milestone | Due | Weight | Deliverable |
-| --- | --- | --- | --- |
-| MS1 Proposal | Thu 01.10.2026, 23:59 (ILIAS) | 10% | max. 2-page PDF, also committed as `docs/proposal.pdf` |
-| MS1 Reviews | Thu 08.10.2026 | 10% | 2 anonymous peer reviews |
-| MS2 Feature Pipeline | Thu 05.11.2026 | 10% | repo state + `docs/ms2_summary.pdf` |
-| MS2 Reviews | Thu 12.11.2026 | 10% | 2 peer reviews |
-| MS3 Training Pipeline | Thu 03.12.2026 | 5% | repo state + `docs/ms3_summary.pdf` |
-| MS3 Reviews | Thu 10.12.2026 | 5% | 2 peer reviews |
-| Oral Exam (Q&A) | Thu 17.12.2026 | 30% | ~15 min individual, on this repo, no presentation |
-| MS4 Live System | Sun 10.01.2027 | 20% | code freeze, deployed URL, max. 3 min video pitch, `docs/ms4_summary.pdf` |
+| Test slice | Rows | Positives | Model | Persistence | Climatology |
+| --- | --- | --- | --- | --- | --- |
+| Overall | 11 290 | 636 | **0.666** | 0.301 | 0.632 |
+| Currently clean cells (onsets) | 10 692 | 400 | **0.527** | 0.133 | 0.486 |
+| Transitions only | 762 | 400 | 0.679 | 0.349 | **0.705** |
+| Afternoon, 14 to 23 UTC | 3 723 | 314 | **0.704** | 0.377 | 0.679 |
+| Other hours | 7 567 | 322 | **0.618** | 0.299 | 0.577 |
 
-Milestones are graded at the **last commit before the deadline**. Tag them: `git tag ms2 && git push --tags`.
+The model beats persistence by 0.37 overall (the proposal asked for 0.10). Climatology
+is the harder baseline and is still ahead on the transitions-only slice. A local run
+and the GitHub Actions run on the same feature build give the same numbers.
 
-### Milestone contents
+**Retraining** is a GitHub Actions workflow, unlike capture. A dropped hourly sweep is
+lost for good; a dropped weekly retrain only leaves the production model a week older,
+and the run history is public. Each run page lists the test metrics, the lineage of the
+training set and the newest `feature_runs` rows, which is also the visible record that
+the hourly feature cron runs. The workflow reads the feature store with a read-only
+Postgres role (`DATABASE_URL` secret) through Railway's TCP proxy.
 
-- **MS1 Proposal:** problem statement (what, horizon, success criterion vs. a baseline), originality & motivation, data source & features (update frequency, label, leakage/split), system design (embedded FTI diagram, stack, repo link).
-- **MS2 Feature pipeline:** automated ingestion + backfill, feature engineering & storage, scheduled execution (not manual), Docker image, pinned deps, README.
-- **MS3 Training pipeline:** reads MS2 features, reproducible training & evaluation without leakage, MLflow/W&B tracking, model registered, auto-retrain trigger.
-- **MS4 Live system:** all 3 pipelines + feature store, scheduled automation and cloud deploy, serving UI, observability (tracking, deployed version, drift monitoring), tests/Docker/pinned deps.
+### Model registry: MLflow on Railway
 
-Each milestone summary (max. 2 pages) contains what was achieved **and** a numbered response to every reviewer point (A1, B1, E1 …) with status `Changed · Partly · Rejected · Not yet` and the commit/file.
+| Service | Role |
+| --- | --- |
+| `MLFlow` | tracking server and registry (3.3), serves artifacts itself so clients never talk to the bucket |
+| `Postgres-5Eh7` | MLflow backend store, separate from the feature store database |
+| `Minio` | S3-compatible artifact store on a Railway volume: models, training sets, evaluation files |
+| `Caddy` | the only public entry, HTTPS with basic auth in front of MLflow |
+
+Inference (MS4) loads `models:/skyjam@production` from this server. Every registered
+version carries the feature build, the feature version and the commit it was trained with.
 
 ## Repository layout
 
 ```
 ├── README.md            prediction · FTI diagram · clone-and-run steps · live URL · video link (by MS4)
-├── docs/                proposal.pdf, ms2_summary.pdf, ms3_summary.pdf, ms4_summary.pdf, architecture.png
+├── docs/                proposal.pdf, ms2_summary.pdf, ms3_summary.pdf, architecture.png
 ├── services/ingestor/   Go capture service (Railway): ADS-B client, sampling grid, Postgres store, migrations
 ├── src/skyjam/
-│   ├── common/          shared code (schema, config, db read path, grid)
-│   ├── features/        feature engineering on top of the store
-│   ├── training/        training pipeline (read features, train, evaluate, register)
-│   └── inference/       inference pipeline (load model, predict, serve)
-├── ui/                  Astro frontend (map of the 6 h forecast), fed by the Go API
-├── config/              settings without secrets
+│   ├── common/          shared code (schema, config, db read path, grid, alerts, code version)
+│   ├── features/        feature pipeline (aggregate, build features, quality gate, write)
+│   ├── training/        training pipeline (split, baselines, evaluate, train and register)
+│   └── inference/       inference pipeline (MS4)
 ├── tests/               unit tests, run in CI
-├── notebooks/           exploration only
-├── .github/workflows/   CI (Python + Go against a real Postgres)
+├── .github/workflows/   ci.yml (Python + Go against a real Postgres), retrain.yml (weekly training)
 ├── Dockerfile           (+ services/ingestor/Dockerfile for the Go service)
+├── railway.json         cron and start command of the features service
 ├── pyproject.toml + uv.lock
 ├── .env.example
 └── .gitignore
 ```
 
 Keep feature definitions in one place shared by training and inference to avoid training–serving skew.
-
-## Rules
-
-- No secrets in the repo or its history. Use `.env` (gitignored) and GitHub Secrets; a leaked key must be rotated.
-- No data, model artifacts or `mlruns/` in git.
-- Pipelines never import from notebooks.
-- AI tools are allowed, but every line and decision must be explainable at the oral exam.
-- Individual work; inspiration from mlops-lab.ch and KTH ID2223 is fine, copying is not.
-
-## Course material
-
-`ilias-dump/` (local only, gitignored and not redistributed) holds the ILIAS course export.
-
-Lecturers: Marc Bravin (module head), Florian Bär, Tobias Mérinat, Josiah Rohrer. Thursdays 09:05–11:25, Rotkreuz S1A_209.

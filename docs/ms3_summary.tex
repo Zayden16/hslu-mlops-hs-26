@@ -1,0 +1,169 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage{fontspec}
+\setmainfont{lmroman10-regular.otf}[
+  BoldFont       = lmroman10-bold.otf,
+  ItalicFont     = lmroman10-italic.otf,
+  BoldItalicFont = lmroman10-bolditalic.otf]
+\setmonofont{lmmono10-regular.otf}[Scale=MatchLowercase]
+
+\usepackage[a4paper,margin=1.5cm,headsep=4mm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{hslu}{HTML}{1F4E79}
+\titleformat{\section}{\normalfont\large\bfseries\color{hslu}}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{0.8ex plus .2ex}{0.35ex}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.35ex plus 0.2ex minus 0.1ex}
+\setlength{\tabcolsep}{4pt}
+\setlist{nosep,leftmargin=1.2em,topsep=0.2ex}
+
+\pagestyle{fancy}\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancyhead[L]{\footnotesize\color{hslu}\textbf{skyjam} · MS3 Summary}
+\fancyhead[R]{\footnotesize\color{hslu}MLOps HS26 · I.BA\_MLOPS.H2601}
+\fancyfoot[C]{\footnotesize Page \thepage\ / 2}
+
+\newcommand{\repo}{https://github.com/Zayden16/hslu-mlops-hs-26}
+% \path breaks long file names at slashes and dots instead of running into
+% the margin (MS2 point E7).
+\newcommand{\code}{\path}
+\newcommand{\st}[1]{\textbf{[#1]}}
+
+\begin{document}
+
+{\color{hslu}\Large\bfseries MS3 Summary: skyjam, Forecasting GNSS Interference over European Airspace\par}
+\vspace{0.3ex}
+{\footnotesize Yazdan Musa (\href{https://github.com/Zayden16}{github.com/Zayden16}) · MLOps HS26 · MS3 Training Pipeline · \url{\repo}\par}
+\vspace{0.3ex}
+{\color{hslu}\hrule height 1pt}
+\vspace{0.3ex}
+
+\textbf{Terms.} A \emph{cell-hour} is one H3 hexagon (about 180\,km) in one UTC hour. It is
+\emph{degraded} when at least 30\,\% of its cruise aircraft report NIC $<$ 7. The model predicts
+whether a cell is degraded 6 hours later. \emph{Persistence} says the cell stays as it is now.
+\emph{Climatology} says it does what it usually does at that hour of the day.
+
+\section{What I achieved in this milestone}
+
+\begin{itemize}
+\item \textbf{A training pipeline that runs from the feature store to the registry.}
+  \code{skyjam-train} reads one build of the feature store, splits it by time (70/15/15, with a
+  6\,h gap between the parts), trains one LightGBM model, scores it against both baselines on the
+  untouched test part, and logs everything to MLflow. The workflow \code{.github/workflows/retrain.yml}
+  runs it every Monday 03:17 UTC and on demand. Its first green run (Actions run
+  \code{47152037080}, 03.12.) registered \code{skyjam} version 1 with the alias \code{production}.
+\item \textbf{The model must earn its place.} It is registered only if its test PR-AUC beats
+  persistence \emph{and} climatology. The alias \code{production} moves only if it is at least as
+  good as the current production model on the same test rows.
+\item \textbf{Result} on the test part (19.11. to 03.12., PR-AUC, best value in bold):
+
+  {\footnotesize
+  \begin{tabular}{@{}lrrrrr@{\hspace{1.6em}}lrrrrr@{}}
+  \toprule
+  Slice & Rows & Pos. & Model & Pers. & Clim. & Region & Rows & Pos. & Model & Pers. & Clim. \\
+  \midrule
+  Overall                 & 11\,290 & 636 & \textbf{0.666} & 0.301 & 0.632 & Interference discs & 3\,605 & 603 & \textbf{0.681} & 0.355 & 0.656 \\
+  Clean now (onsets)      & 10\,692 & 400 & \textbf{0.527} & 0.133 & 0.486 & Control discs      & 7\,685 &  33 & \textbf{0.347} & 0.013 & 0.246 \\
+  Transitions only        &     762 & 400 & 0.679 & 0.349 & \textbf{0.705} & Baltic south       &    570 & 155 & 0.739 & 0.316 & \textbf{0.759} \\
+  Afternoon (14--23 UTC)  &  3\,723 & 314 & \textbf{0.704} & 0.377 & 0.679 & Poland east        &    444 & 184 & 0.824 & 0.650 & \textbf{0.832} \\
+  Other hours             &  7\,567 & 322 & \textbf{0.618} & 0.299 & 0.577 & Romania / Moldova  &    866 & 143 & \textbf{0.273} & 0.177 & 0.233 \\
+  \bottomrule
+  \end{tabular}}
+
+  The model beats persistence by 0.37 overall (my proposal asked for 0.10). Climatology is the
+  harder baseline. It is still ahead on the transitions-only slice and in the two busiest
+  interference regions, and its recall on onsets is the same (0.39 against 0.38; persistence has 0).
+\item \textbf{Same rows, same result.} The seed and the thread count are fixed. A run on my
+  laptop and the run on GitHub Actions, on the same feature build, give identical metrics.
+\item \textbf{Why retraining runs on GitHub Actions, although I moved capture away from it.}
+  GitHub drops scheduled runs under load. For capture that is fatal, because a missed hour of the
+  feed cannot be downloaded later. A missed weekly retrain only leaves the production model one
+  week older, and I can start the run by hand. In return the run history is public, which
+  Railway's cron history is not. The workflow reads the feature store through a read-only
+  Postgres role, and reaches MLflow with a login kept in GitHub Secrets.
+\item \textbf{What it cost me.} My first model lost to climatology (0.598 against 0.632), so my own
+  gate refused to register it. I added the cell's state at the predicted hour of day on the last
+  seven days, 7-day means and the cell position, and redeployed the feature build as version
+  \code{v3-target-hour-thin}. The first workflow run also failed (run \code{47151519070}): the
+  MLflow 3.16 client sent every metric twice to the 3.3 server. Fixed in \code{7cb684d}. All MS3
+  code landed on the deadline day, so the workflow has only run by manual dispatch. The first
+  scheduled run is due on Monday 07.12.
+\item \textbf{Look first at:} \code{src/skyjam/training/train.py}, \code{tests/test_training.py},
+  the retrain run pages under \emph{Actions} (metrics, regions, lineage, feature builds), and the
+  README section \emph{Training pipeline}.
+\end{itemize}
+
+\section{Response to MS2 reviews}
+
+No peer review reached me in this round, so these are the editors' points E1 to E8.
+
+\textbf{E1 · Freeze the training set.} \st{Changed} (\code{b616902}, \code{5474a3e}) I did both
+options. Every training run uploads the exact rows it used to MLflow as
+\code{training_set/<feature_run_id>.parquet}, with a sha256 of the file. The run is tagged with
+\code{feature_run_id}, \code{feature_version} and the training commit, and with the
+\code{feature_runs} row of that build, which now also stores \code{code_sha} and
+\code{raw_last_slot} (the newest raw hour the build read). \code{read_features} takes a
+\code{max_slot} that cuts the history, and \code{skyjam-train} with \code{--features-parquet}
+retrains from a stored file, so a model can be rebuilt after the code has changed. A test checks
+that the uploaded file equals the training table. Limit: on a \texttt{railway up} deploy the
+commit comes from a variable I set by hand.
+
+\textbf{E2 · Show that the schedule runs.} \st{Changed} (\code{1c0503d}) \code{feature_runs} holds
+607 builds from 08.11. 12:37 to 03.12. 16:30 UTC, all succeeded, and each of the 605 hours in that
+span has one. Every training run prints the newest builds on its public Actions page, so this can
+be checked without Railway access. The three newest at the time of writing:
+
+{\footnotesize
+\begin{tabular}{@{}lllrl@{}}
+\toprule
+run\_id & feature\_version & raw\_last\_slot & labelled\_rows & code\_sha \\
+\midrule
+\code{features-20261203T162947Z} & \code{v3-target-hour-thin} & 03.12. 16:00 & 74\,907 & \code{20365da} \\
+\code{features-20261203T162448Z} & \code{v2-neighbours} & (not recorded yet) & 74\,907 & (not recorded yet) \\
+\code{features-20261203T152540Z} & \code{v2-neighbours} & (not recorded yet) & 74\,848 & (not recorded yet) \\
+\bottomrule
+\end{tabular}}
+
+For training, the run history is the workflow's page on GitHub.
+
+\textbf{E3 · Build the monitoring you listed.} \st{Partly} Done one day after the MS2 commit
+(\code{f2e1f65}): the feature cron alerts through ntfy when the newest captured hour is more than
+2\,h old, and when a feature build fails or crashes. The ingestor alerts on a degraded sweep.
+Not yet: reading \code{x-ratelimit-remaining}. Hourly sweeps use 432 of the 500 daily requests,
+and I did not want to redeploy the capture service on a deadline day. Since 28.10., 875 of 881
+hours have data. I have not yet looked into the six empty ones (11.11. and 17.11.).
+
+\textbf{E4 · Transitions, regions and the lost afternoons.} \st{Changed} (\code{b616902},
+\code{5474a3e}) The table above reports PR-AUC overall, on transitions, on currently clean cells
+and per region, against both baselines. All 18 regions are on the Actions run page and in
+\code{evaluation/test_metrics.csv} in MLflow. The count of thin neighbours is now the feature
+\code{nbr_thin_count}, with tests. Its gain is small (rank 32 of 40 features). Rows per hour of
+the day: training has between 1\,095 (19 UTC) and 3\,199 (07 UTC) labelled rows per hour, the test
+part between 97 and 837. The thin hours are 18 to 03 UTC, mostly because little traffic flies at
+night. The afternoon hours are not thin enough to drop (3\,723 test rows), and the model is in
+fact better there than in the other hours.
+
+\textbf{E5 · Deploy MLflow.} \st{Partly} Deployed on Railway since 26.11.: an MLflow 3.3 server,
+behind Caddy with basic auth. Two things differ from my MS2 text: the backend is a separate
+Postgres service, not a second database, and artifacts are in MinIO (S3) on a volume. Training
+registers the model there. The inference pipeline is MS4, but the path it will use,
+\code{models:/skyjam@production}, is loaded in \code{tests/test_training.py}.
+
+\textbf{E6 · Trim the README.} \st{Changed} The four sections that repeated course text are
+removed. The README now has a training and a model registry section instead.
+
+\textbf{E7 · Summary PDF cut off.} \st{Changed} File names in this document break at slashes and
+dots. I checked the build log for overfull lines and looked at both pages.
+
+\textbf{E8 · Type hints.} \st{Changed} (\code{20365da}) All 56 functions in \code{src/skyjam}
+have full type hints. The last one missing was \code{import_rows}. Test functions stay untyped.
+
+\end{document}
