@@ -110,20 +110,22 @@ def read_cell_hourly(
     engine: Engine,
     start: datetime | None = None,
     end: datetime | None = None,
+    keep_thin: bool = False,
 ) -> pd.DataFrame:
     """Aggregate raw observations into per-cell hourly rows.
 
     This reuses `features.aggregate.aggregate_cells`, the exact function the
     unit tests cover and the inference pipeline calls on a live snapshot, so
     the stored history and a freshly pulled snapshot are aggregated by
-    identical code.
+    identical code. `keep_thin` also returns cell-slots below the traffic
+    floor, which the feature build counts as thin neighbours.
     """
     from skyjam.features.aggregate import aggregate_cells, assign_cells
 
     observations = read_observations(engine, start=start, end=end, cruise_only=True)
     if observations.empty:
         return pd.DataFrame()
-    return aggregate_cells(assign_cells(observations))
+    return aggregate_cells(assign_cells(observations), keep_thin=keep_thin)
 
 
 def ingest_run_summary(engine: Engine, limit: int = 200) -> pd.DataFrame:
@@ -180,7 +182,7 @@ def slot_coverage(engine: Engine) -> pd.DataFrame:
 
 # Bumped whenever a feature definition or threshold in schema.py changes, so a
 # training run can name exactly which feature semantics it was trained on.
-FEATURE_VERSION = "v2-neighbours"
+FEATURE_VERSION = "v3-target-hour-thin"
 
 FEATURE_TABLE = "cell_hourly_features"
 FEATURE_RUNS_TABLE = "feature_runs"
@@ -199,12 +201,20 @@ CREATE TABLE IF NOT EXISTS {FEATURE_RUNS_TABLE} (
 )
 """
 
+# Added for MS2 review E1: which code built the table, and the newest raw slot
+# it read. Kept as ALTERs so the existing table on Railway is upgraded in place.
+FEATURE_RUNS_MIGRATIONS = (
+    f"ALTER TABLE {FEATURE_RUNS_TABLE} ADD COLUMN IF NOT EXISTS code_sha TEXT",
+    f"ALTER TABLE {FEATURE_RUNS_TABLE} ADD COLUMN IF NOT EXISTS raw_last_slot TIMESTAMPTZ",
+)
+
 
 def write_features(
     engine: Engine,
     features: pd.DataFrame,
     run_id: str,
     cell_slots: int,
+    raw_last_slot: datetime | None = None,
 ) -> None:
     """Replace the materialised feature table and record the build.
 
@@ -217,6 +227,8 @@ def write_features(
     from datetime import UTC
     from datetime import datetime as dt
 
+    from skyjam.common.version import code_sha
+
     staging = f"{FEATURE_TABLE}_staging"
     out = features.copy()
     out["feature_version"] = FEATURE_VERSION
@@ -224,6 +236,8 @@ def write_features(
 
     with engine.begin() as conn:
         conn.execute(text(FEATURE_RUNS_DDL))
+        for statement in FEATURE_RUNS_MIGRATIONS:
+            conn.execute(text(statement))
         conn.execute(text(f"DROP TABLE IF EXISTS {staging}"))
     # Postgres caps a statement at 65535 bind parameters; size chunks by width.
     chunk = max(1, 60_000 // max(1, len(out.columns)))
@@ -242,9 +256,10 @@ def write_features(
                 f"""
                 INSERT INTO {FEATURE_RUNS_TABLE}
                 (run_id, feature_version, built_at, first_slot, last_slot,
-                 cell_slots, labelled_rows, positive_rate, status)
+                 cell_slots, labelled_rows, positive_rate, status,
+                 code_sha, raw_last_slot)
                 VALUES (:run_id, :v, :built_at, :first, :last, :cells, :rows,
-                        :pos, 'succeeded')
+                        :pos, 'succeeded', :sha, :raw_last)
                 """
             ),
             {
@@ -256,13 +271,45 @@ def write_features(
                 "cells": cell_slots,
                 "rows": len(out),
                 "pos": float(out["target_is_degraded"].mean()) if len(out) else None,
+                "sha": code_sha(),
+                "raw_last": raw_last_slot,
             },
         )
 
 
-def read_features(engine: Engine) -> pd.DataFrame:
-    """Read the materialised feature table, the entry point for training."""
-    frame = pd.read_sql(text(f"SELECT * FROM {FEATURE_TABLE}"), engine)  # noqa: S608
+def read_features(engine: Engine, max_slot: datetime | None = None) -> pd.DataFrame:
+    """Read the materialised feature table, the entry point for training.
+
+    The table is swapped in one transaction, so a single SELECT returns the
+    rows of exactly one build, and every row names that build in
+    `feature_run_id`. `max_slot` (inclusive) cuts the history, so the rows of
+    an earlier training set can be read again from a later build.
+    """
+    query = f"SELECT * FROM {FEATURE_TABLE}"  # noqa: S608
+    params: dict[str, object] = {}
+    if max_slot is not None:
+        query += " WHERE slot_start <= :max_slot"
+        params["max_slot"] = max_slot
+    frame = pd.read_sql(text(query), engine, params=params)
     if not frame.empty:
         frame["slot_start"] = pd.to_datetime(frame["slot_start"], utc=True)
     return frame
+
+
+def read_feature_runs(engine: Engine, limit: int = 24) -> pd.DataFrame:
+    """The newest feature builds, newest first: the run history of the cron."""
+    return pd.read_sql(
+        text(f"SELECT * FROM {FEATURE_RUNS_TABLE} ORDER BY built_at DESC LIMIT :limit"),
+        engine,
+        params={"limit": limit},
+    )
+
+
+def read_feature_run(engine: Engine, run_id: str) -> dict[str, object]:
+    """The audit row of one feature build, logged with every model trained on it."""
+    frame = pd.read_sql(
+        text(f"SELECT * FROM {FEATURE_RUNS_TABLE} WHERE run_id = :run_id"),  # noqa: S608
+        engine,
+        params={"run_id": run_id},
+    )
+    return {} if frame.empty else frame.iloc[0].to_dict()

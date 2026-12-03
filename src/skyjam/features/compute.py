@@ -55,7 +55,7 @@ def _regular_hourly_index(frame: pd.DataFrame) -> pd.DataFrame:
 NEIGHBOUR_LAG_HOURS: tuple[int, ...] = (1, 3, 6)
 
 
-def _neighbour_state(frame: pd.DataFrame) -> pd.DataFrame:
+def _neighbour_state(frame: pd.DataFrame, thin: pd.DataFrame) -> pd.DataFrame:
     """Same-slot state of the six adjacent H3 cells (ring 1).
 
     Interference regions grow and shrink as a whole (MS1 review A3 / E1), so a
@@ -63,6 +63,10 @@ def _neighbour_state(frame: pd.DataFrame) -> pd.DataFrame:
     neighbours observed in the same slot contribute: an unobserved neighbour
     is unknown, never counted as clean. Values at slot *t* use slot *t* only,
     so the result obeys the same leakage rule as the per-cell columns.
+
+    `thin` lists the cell-slots that had traffic below the floor. They have no
+    state of their own, but they are counted: aircraft avoid a jammed area, so
+    neighbours whose traffic has thinned out are a signal (MS1 review A1).
     """
     observed = frame.loc[
         frame["degraded_share"].notna(),
@@ -76,15 +80,23 @@ def _neighbour_state(frame: pd.DataFrame) -> pd.DataFrame:
         ],
         columns=["h3_cell", "nbr_cell"],
     )
-    joined = pairs.merge(
-        observed.rename(columns={"h3_cell": "nbr_cell"}), on="nbr_cell"
+    keys = ["h3_cell", "slot_start"]
+    state = (
+        pairs.merge(observed.rename(columns={"h3_cell": "nbr_cell"}), on="nbr_cell")
+        .groupby(keys, as_index=False)
+        .agg(
+            nbr_observed=("nbr_cell", "size"),
+            nbr_degraded_share_mean=("degraded_share", "mean"),
+            nbr_degraded_share_max=("degraded_share", "max"),
+            nbr_degraded_count=(LABEL_COLUMN, "sum"),
+        )
     )
-    return joined.groupby(["h3_cell", "slot_start"], as_index=False).agg(
-        nbr_observed=("nbr_cell", "size"),
-        nbr_degraded_share_mean=("degraded_share", "mean"),
-        nbr_degraded_share_max=("degraded_share", "max"),
-        nbr_degraded_count=(LABEL_COLUMN, "sum"),
+    thin_count = (
+        pairs.merge(thin.rename(columns={"h3_cell": "nbr_cell"}), on="nbr_cell")
+        .groupby(keys, as_index=False)
+        .agg(nbr_thin_count=("nbr_cell", "size"))
     )
+    return state.merge(thin_count, on=keys, how="outer")
 
 
 def build_features(cells: pd.DataFrame) -> pd.DataFrame:
@@ -108,6 +120,15 @@ def build_features(cells: pd.DataFrame) -> pd.DataFrame:
         )
     )
 
+    # Cell-slots below the traffic floor are neither examples nor labels: one
+    # bad airframe would make a 100 % outage. Only their position is kept, for
+    # the count of thin neighbours.
+    is_thin = frame["aircraft_count"] < MIN_AIRCRAFT_PER_CELL
+    thin = frame.loc[is_thin, ["h3_cell", "slot_start"]]
+    frame = frame[~is_thin]
+    if frame.empty:
+        return pd.DataFrame()
+
     frame = _regular_hourly_index(frame)
     grouped = frame.groupby("h3_cell", sort=False)
 
@@ -117,17 +138,35 @@ def build_features(cells: pd.DataFrame) -> pd.DataFrame:
         frame[f"is_degraded_lag_{lag}h"] = grouped[LABEL_COLUMN].shift(lag)
 
     # --- Rolling context, strictly backward looking ---
-    for window in (6, 24):
+    for window in (6, 24, 168):
         frame[f"degraded_share_mean_{window}h"] = grouped["degraded_share"].transform(
             lambda s, w=window: s.shift(1).rolling(w, min_periods=1).mean()
         )
     frame["aircraft_count_mean_24h"] = grouped["aircraft_count"].transform(
         lambda s: s.shift(1).rolling(24, min_periods=1).mean()
     )
+    frame["is_degraded_mean_168h"] = grouped[LABEL_COLUMN].transform(
+        lambda s: s.shift(1).rolling(168, min_periods=1).mean()
+    )
+
+    # --- History of the hour that is being predicted ---
+    # What this cell did at the target's hour of day on each of the last seven
+    # days. Seen from t these are lags of 24*d - horizon hours (18, 42, ...
+    # 162 h for a 6 h horizon), so every value lies in the past. This is the
+    # climatology baseline as a feature, but rolling and without future rows.
+    first_day = FORECAST_HORIZON_HOURS // 24 + 1
+    days = range(first_day, first_day + 7)
+    target_hour_lags = [24 * day - FORECAST_HORIZON_HOURS for day in days]
+    frame["is_degraded_at_target_hour_7d"] = pd.concat(
+        [grouped[LABEL_COLUMN].shift(lag) for lag in target_hour_lags], axis=1
+    ).mean(axis=1)
+    frame["degraded_share_at_target_hour_7d"] = pd.concat(
+        [grouped["degraded_share"].shift(lag) for lag in target_hour_lags], axis=1
+    ).mean(axis=1)
 
     # --- Neighbour-cell context, same slot plus lags on the regular grid ---
-    frame = frame.merge(_neighbour_state(frame), on=["h3_cell", "slot_start"], how="left")
-    frame["nbr_observed"] = frame["nbr_observed"].fillna(0)
+    frame = frame.merge(_neighbour_state(frame, thin), on=["h3_cell", "slot_start"], how="left")
+    frame[["nbr_observed", "nbr_thin_count"]] = frame[["nbr_observed", "nbr_thin_count"]].fillna(0)
     frame = frame.sort_values(["h3_cell", "slot_start"]).reset_index(drop=True)
     grouped = frame.groupby("h3_cell", sort=False)
     for lag in NEIGHBOUR_LAG_HOURS:
@@ -142,6 +181,11 @@ def build_features(cells: pd.DataFrame) -> pd.DataFrame:
     # --- Calendar features: interference has a strong daily rhythm ---
     frame["hour_utc"] = frame["slot_start"].dt.hour
     frame["day_of_week"] = frame["slot_start"].dt.dayofweek
+
+    # --- Position: where the cell is, so the model can learn regional rates ---
+    centres = {cell: h3.cell_to_latlng(cell) for cell in frame["h3_cell"].unique()}
+    frame["cell_lat"] = frame["h3_cell"].map(lambda cell: centres[cell][0])
+    frame["cell_lon"] = frame["h3_cell"].map(lambda cell: centres[cell][1])
 
     # --- Target: the cell state `horizon` hours into the future ---
     frame[TARGET_COLUMN] = grouped[LABEL_COLUMN].shift(-FORECAST_HORIZON_HOURS)
@@ -245,7 +289,9 @@ def _run(args: argparse.Namespace) -> None:
         logger.error("capture watchdog: %s", stale)
         alerts.send("skyjam capture STALE", stale, priority="urgent", tags="warning,satellite")
 
-    cells = read_cell_hourly(engine)
+    # Thin cell-slots are read too: they are not examples, but the build
+    # counts them as neighbours.
+    cells = read_cell_hourly(engine, keep_thin=True)
     if cells.empty:
         logger.error("no observations in the feature store; is the ingest service running?")
         sys.exit(1)
@@ -278,7 +324,14 @@ def _run(args: argparse.Namespace) -> None:
 
     if not args.no_store:
         run_id = datetime.now(UTC).strftime("features-%Y%m%dT%H%M%SZ")
-        write_features(engine, features, run_id=run_id, cell_slots=len(cells))
+        usable = cells["aircraft_count"] >= MIN_AIRCRAFT_PER_CELL
+        write_features(
+            engine,
+            features,
+            run_id=run_id,
+            cell_slots=int(usable.sum()),
+            raw_last_slot=cells["slot_start"].max(),
+        )
         logger.info("feature store updated, run %s", run_id)
 
     if args.out:

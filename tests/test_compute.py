@@ -6,8 +6,10 @@ excellent-looking model that cannot work in production.
 
 from __future__ import annotations
 
+import h3
 import numpy as np
 import pandas as pd
+import pytest
 
 from skyjam.common.schema import FORECAST_HORIZON_HOURS, TARGET_COLUMN
 from skyjam.features.compute import build_features, feature_columns
@@ -135,3 +137,60 @@ class TestMultiCell:
 
     def test_empty_input_returns_empty(self):
         assert build_features(pd.DataFrame()).empty
+
+
+class TestTargetHourHistory:
+    def test_it_is_the_state_at_the_predicted_hour_on_earlier_days(self):
+        # Degraded every day at 12:00 UTC only, for ten days.
+        slots = pd.date_range("2026-09-01", periods=240, freq="h", tz="UTC")
+        features = build_features(
+            make_cells(n_hours=240, pattern=[0.9 if s.hour == 12 else 0.0 for s in slots])
+        )
+        by_slot = features.set_index("slot_start")
+
+        # 06:00 predicts 12:00, which was degraded on all seven days before.
+        at_six = by_slot.loc[pd.Timestamp("2026-09-09 06:00", tz="UTC")]
+        assert at_six["is_degraded_at_target_hour_7d"] == 1.0
+        assert at_six["degraded_share_at_target_hour_7d"] == pytest.approx(0.9)
+        # 07:00 predicts 13:00, which was never degraded.
+        at_seven = by_slot.loc[pd.Timestamp("2026-09-09 07:00", tz="UTC")]
+        assert at_seven["is_degraded_at_target_hour_7d"] == 0.0
+
+    def test_it_does_not_contain_the_target(self):
+        slots = pd.date_range("2026-09-01", periods=240, freq="h", tz="UTC")
+        quiet = [0.0] * 240
+        target_slot = pd.Timestamp("2026-09-09 12:00", tz="UTC")
+        jammed = [0.9 if s == target_slot else 0.0 for s in slots]
+        row = pd.Timestamp("2026-09-09 06:00", tz="UTC")
+
+        a = build_features(make_cells(n_hours=240, pattern=quiet)).set_index("slot_start").loc[row]
+        b = build_features(make_cells(n_hours=240, pattern=jammed)).set_index("slot_start").loc[row]
+
+        assert b[TARGET_COLUMN] == 1 and a[TARGET_COLUMN] == 0
+        assert a["is_degraded_at_target_hour_7d"] == b["is_degraded_at_target_hour_7d"] == 0.0
+
+
+class TestThinNeighbours:
+    CELL = "831f1dfffffffff"
+
+    def _pair(self, neighbour_count: int) -> pd.DataFrame:
+        neighbour = sorted(h3.grid_ring(self.CELL, 1))[0]
+        thin = make_cells(cell=neighbour, pattern=[0.9] * 72)
+        thin["aircraft_count"] = neighbour_count
+        return pd.concat([make_cells(cell=self.CELL), thin], ignore_index=True)
+
+    def test_a_neighbour_below_the_floor_is_counted_but_has_no_state(self):
+        features = build_features(self._pair(neighbour_count=3))
+
+        assert set(features["h3_cell"]) == {self.CELL}, "a thin cell is never an example"
+        assert (features["nbr_thin_count"] == 1).all()
+        # Its 90 % degraded share comes from three aircraft and must not count.
+        assert (features["nbr_observed"] == 0).all()
+        assert features["nbr_degraded_share_max"].isna().all()
+
+    def test_a_neighbour_above_the_floor_is_not_thin(self):
+        features = build_features(self._pair(neighbour_count=20))
+        cell_rows = features[features["h3_cell"] == self.CELL]
+
+        assert (cell_rows["nbr_thin_count"] == 0).all()
+        assert (cell_rows["nbr_observed"] == 1).all()

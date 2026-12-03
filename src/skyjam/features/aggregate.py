@@ -97,12 +97,16 @@ def assign_cells(
     return frame
 
 
-def aggregate_cells(observations: pd.DataFrame) -> pd.DataFrame:
+def aggregate_cells(observations: pd.DataFrame, keep_thin: bool = False) -> pd.DataFrame:
     """Aggregate aircraft observations into one row per (cell, hourly slot).
 
     Each aircraft is counted once per slot even if several snapshots caught it,
     so that a slow-moving aircraft lingering in one cell cannot dominate the
     degraded share of that cell.
+
+    `keep_thin` returns the cell-slots below the traffic floor as well. Their
+    state is not reliable; `build_features` uses them only to count how many
+    neighbours of a cell had thin traffic.
     """
     expected = [
         "h3_cell",
@@ -137,7 +141,8 @@ def aggregate_cells(observations: pd.DataFrame) -> pd.DataFrame:
 
     # Cells with too little traffic carry no reliable signal. They are dropped
     # rather than imputed: an unobserved cell is not a quiet cell.
-    grouped = grouped[grouped["aircraft_count"] >= MIN_AIRCRAFT_PER_CELL].copy()
+    if not keep_thin:
+        grouped = grouped[grouped["aircraft_count"] >= MIN_AIRCRAFT_PER_CELL].copy()
 
     grouped["is_degraded"] = (
         grouped["degraded_share"] >= CELL_DEGRADED_SHARE_THRESHOLD

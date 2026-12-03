@@ -220,3 +220,36 @@ def test_feature_store_roundtrip_replaces_previous_build(engine):
     with engine.begin() as conn:
         runs = conn.execute(text("SELECT run_id FROM feature_runs ORDER BY run_id")).all()
     assert [r[0] for r in runs] == ["r1", "r2"], "every build is recorded"
+
+
+def test_read_features_can_cut_history_and_every_build_names_its_code_and_raw_cutoff(engine):
+    from skyjam.common.db import (
+        FEATURE_RUNS_DDL,
+        read_feature_run,
+        read_feature_runs,
+        read_features,
+        write_features,
+    )
+
+    with engine.begin() as conn:
+        conn.execute(text(FEATURE_RUNS_DDL))
+        conn.execute(text("TRUNCATE feature_runs"))
+
+    slots = pd.date_range("2026-10-01", periods=4, freq="h", tz="UTC")
+    feats = pd.DataFrame(
+        {"h3_cell": "x", "slot_start": slots, "degraded_share": 0.1, "target_is_degraded": 0}
+    )
+    raw_last = slots[-1] + timedelta(hours=6)
+    write_features(engine, feats.iloc[:2], run_id="older", cell_slots=2)
+    write_features(engine, feats, run_id="newer", cell_slots=4, raw_last_slot=raw_last)
+
+    # A training set that ended at 01:00 can be read again from the later build.
+    cut = read_features(engine, max_slot=slots[1])
+    assert list(cut["slot_start"]) == list(slots[:2])
+    assert set(cut["feature_run_id"]) == {"newer"}
+
+    build = read_feature_run(engine, "newer")
+    assert build["raw_last_slot"] == raw_last
+    assert build["code_sha"], "the build records which commit produced it"
+    assert list(read_feature_runs(engine, limit=1)["run_id"]) == ["newer"]
+    assert read_feature_run(engine, "no-such-build") == {}
