@@ -1,0 +1,348 @@
+---
+// One static page. `forecasts.json` is written by `skyjam-predict` right
+// before the build, so the page is rebuilt with every forecast and the
+// request path contains no Python and no database.
+import forecast from "../data/forecasts.json";
+
+const REPO = "https://github.com/Zayden16/hslu-mlops-hs-26";
+
+const utc = (iso: string) =>
+  new Date(iso).toLocaleString("en-GB", {
+    timeZone: "UTC",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  }) + " UTC";
+const percent = (p: number) => `${Math.round(p * 100)} %`;
+const title = (region: string) => region.replaceAll("_", " ");
+
+const { model, cells } = forecast;
+const ranked = [...cells].sort((a, b) => b.probability - a.probability);
+const alerts = ranked.filter((c) => c.probability >= model.threshold);
+const onsets = alerts.filter((c) => !c.degraded_now);
+const scores = [
+  { name: "This model", value: model.test_pr_auc.model },
+  { name: "Climatology", value: model.test_pr_auc.climatology },
+  { name: "Persistence", value: model.test_pr_auc.persistence },
+];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>skyjam · GNSS interference forecast</title>
+    <meta
+      name="description"
+      content="Where over Europe aircraft are likely to report degraded GPS integrity six hours from now."
+    />
+  </head>
+  <body>
+    <header>
+      <h1>skyjam</h1>
+      <p class="lead">
+        Where aircraft over Europe are likely to report degraded GPS integrity{" "}
+        <strong>{forecast.horizon_hours} hours from now</strong>.
+      </p>
+    </header>
+
+    <section class="facts">
+      <div>
+        <span class="label">Based on aircraft seen at</span>
+        <span class="value">{utc(forecast.slot)}</span>
+      </div>
+      <div>
+        <span class="label">Forecast valid for</span>
+        <span class="value">{utc(forecast.target_slot)}</span>
+      </div>
+      <div>
+        <span class="label">Cells scored</span>
+        <span class="value">{cells.length}</span>
+      </div>
+      <div>
+        <span class="label">Likely degraded</span>
+        <span class="value">{alerts.length}</span>
+        <span class="note">{onsets.length} of them are clean right now</span>
+      </div>
+    </section>
+
+    <div id="map" aria-label="Map of forecast probabilities per airspace cell"></div>
+    <p class="legend">
+      <span>0 %</span><span class="ramp"></span><span>100 %</span>
+      <span class="key"><i class="solid"></i> degraded now</span>
+      <span class="key"><i class="dashed"></i> clean now</span>
+      <span class="hint">Cells without enough traffic in this hour have no forecast.</span>
+    </p>
+
+    <main>
+      <section>
+        <h2>Highest risk</h2>
+        <table>
+          <thead>
+            <tr><th>Region</th><th>In {forecast.horizon_hours} h</th><th>Now</th><th>Aircraft</th></tr>
+          </thead>
+          <tbody>
+            {
+              ranked.slice(0, 10).map((c) => (
+                <tr>
+                  <td>{title(c.region)}</td>
+                  <td class="num">{percent(c.probability)}</td>
+                  <td>
+                    {c.degraded_now ? "degraded" : "clean"} ({percent(c.degraded_share_now)})
+                  </td>
+                  <td class="num">{c.aircraft_count}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Model in production</h2>
+        <dl>
+          <dt>Registry entry</dt>
+          <dd><code>models:/{model.name}@{model.alias}</code> · version {model.version}</dd>
+          <dt>Trained</dt>
+          <dd>{utc(model.trained_at)}</dd>
+          <dt>Feature build</dt>
+          <dd><code>{model.feature_run_id}</code> ({model.feature_version})</dd>
+          <dt>Code</dt>
+          <dd><a href={`${REPO}/commit/${model.git_sha}`}><code>{model.git_sha.slice(0, 7)}</code></a></dd>
+          <dt>Alert threshold</dt>
+          <dd>{percent(model.threshold)}, chosen on validation data</dd>
+        </dl>
+        <h3>PR-AUC on the held-out test weeks</h3>
+        <ul class="bars">
+          {
+            scores.map((s) => (
+              <li>
+                <span>{s.name}</span>
+                <span class="bar"><i style={`width:${s.value * 100}%`} /></span>
+                <span class="num">{s.value.toFixed(3)}</span>
+              </li>
+            ))
+          }
+        </ul>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        A cell is an H3 hexagon of about 180 km. It counts as degraded when at least 30 % of its
+        cruise-level aircraft broadcast a navigation integrity category below 7. Data:{" "}
+        <a href="https://adsb.lol">adsb.lol</a>, captured hourly.
+      </p>
+      <p>
+        Page built {utc(forecast.generated_at)} · <a href={REPO}>code</a> ·{" "}
+        <a href={`${REPO}/actions/workflows/forecast.yml`}>forecast runs</a> ·{" "}
+        <a href={`${REPO}/actions/workflows/retrain.yml`}>retrain runs</a>
+      </p>
+    </footer>
+
+    <script type="application/json" id="forecast" set:html={JSON.stringify(cells)} />
+    <script>
+      import L from "leaflet";
+      import "leaflet/dist/leaflet.css";
+
+      const cells = JSON.parse(document.getElementById("forecast").textContent);
+      // Green for unlikely, red for likely; the same ramp as the legend.
+      const colour = (p) => `hsl(${150 * (1 - p)} 70% 42%)`;
+
+      // Quarter zoom steps, so the whole capture area fits whatever the width.
+      const map = L.map("map", { scrollWheelZoom: false, zoomSnap: 0.25 });
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution:
+          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        maxZoom: 8,
+      }).addTo(map);
+
+      const hexagons = cells.map((cell) =>
+        L.polygon(cell.boundary, {
+          color: colour(cell.probability),
+          weight: cell.degraded_now ? 2.5 : 1,
+          dashArray: cell.degraded_now ? null : "4 4",
+          fillColor: colour(cell.probability),
+          fillOpacity: 0.15 + 0.55 * cell.probability,
+        }).bindTooltip(
+          `<strong>${Math.round(cell.probability * 100)} %</strong> in 6 h<br>` +
+            `${cell.region.replaceAll("_", " ")}<br>` +
+            `now ${cell.degraded_now ? "degraded" : "clean"}, ${cell.aircraft_count} aircraft`,
+          { sticky: true },
+        ),
+      );
+      const layer = L.featureGroup(hexagons).addTo(map);
+      map.fitBounds(layer.getBounds(), { padding: [10, 10] });
+    </script>
+  </body>
+</html>
+
+<style is:global>
+  :root {
+    --ink: #17202a;
+    --muted: #5d6d7e;
+    --line: #d9dee3;
+    --accent: #1f4e79;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--ink);
+  }
+  body {
+    margin: 0 auto;
+    padding: 1.5rem 1.25rem 3rem;
+    max-width: 68rem;
+    line-height: 1.45;
+  }
+  h1 {
+    margin: 0;
+    font-size: 2rem;
+    color: var(--accent);
+  }
+  h2 {
+    font-size: 1.1rem;
+    margin: 0 0 0.6rem;
+    color: var(--accent);
+  }
+  h3 {
+    font-size: 0.9rem;
+    margin: 1.2rem 0 0.5rem;
+  }
+  a {
+    color: var(--accent);
+  }
+  code {
+    font-size: 0.85em;
+  }
+  .lead {
+    margin: 0.2rem 0 1.2rem;
+    font-size: 1.1rem;
+    color: var(--muted);
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+  }
+  .facts div {
+    border: 1px solid var(--line);
+    border-radius: 0.5rem;
+    padding: 0.6rem 0.8rem;
+  }
+  .label,
+  .note {
+    display: block;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .value {
+    font-size: 1.25rem;
+    font-weight: 600;
+  }
+  #map {
+    height: 34rem;
+    border: 1px solid var(--line);
+    border-radius: 0.5rem;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.9rem;
+    margin: 0.5rem 0 1.75rem;
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+  .ramp {
+    width: 9rem;
+    height: 0.6rem;
+    border-radius: 0.3rem;
+    background: linear-gradient(to right, hsl(150 70% 42%), hsl(75 70% 42%), hsl(0 70% 42%));
+  }
+  .key i {
+    display: inline-block;
+    width: 1.4rem;
+    margin-right: 0.3rem;
+    vertical-align: middle;
+    border-top: 2.5px solid var(--muted);
+  }
+  .key i.dashed {
+    border-top: 1.5px dashed var(--muted);
+  }
+  main {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+    gap: 2rem;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+  }
+  th,
+  td {
+    text-align: left;
+    padding: 0.35rem 0.5rem 0.35rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+  th {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  td:first-child {
+    text-transform: capitalize;
+  }
+  .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  dl {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 0.3rem 1rem;
+    margin: 0;
+    font-size: 0.9rem;
+  }
+  dt {
+    color: var(--muted);
+  }
+  dd {
+    margin: 0;
+  }
+  .bars {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    font-size: 0.9rem;
+  }
+  .bars li {
+    display: grid;
+    grid-template-columns: 6.5rem 1fr 3rem;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.3rem;
+  }
+  .bar {
+    height: 0.6rem;
+    background: #edf0f2;
+    border-radius: 0.3rem;
+  }
+  .bar i {
+    display: block;
+    height: 100%;
+    border-radius: 0.3rem;
+    background: var(--muted);
+  }
+  .bars li:first-child .bar i {
+    background: var(--accent);
+  }
+  footer {
+    margin-top: 2.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+</style>

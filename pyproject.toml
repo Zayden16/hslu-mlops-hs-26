@@ -40,6 +40,7 @@ dev = [
 skyjam-features = "skyjam.features.compute:main"
 skyjam-import-legacy = "skyjam.features.import_legacy:main"
 skyjam-train = "skyjam.training.train:main"
+skyjam-predict = "skyjam.inference.predict:main"
 
 [build-system]
 requires = ["hatchling"]

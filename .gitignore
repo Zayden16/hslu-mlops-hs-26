@@ -31,6 +31,12 @@ wandb/
 .idea/
 .vscode/
 
+# UI build output and the generated forecast (data, never in git)
+ui/node_modules/
+ui/dist/
+ui/.astro/
+ui/src/data/forecasts.json
+
 # Course material dump (not redistributable)
 ilias-dump/
 Course Documents/

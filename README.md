@@ -19,9 +19,9 @@ history**, which is why a Go service polls the feed continuously from MS1 onward
 | MS2 summary | [`docs/ms2_summary.pdf`](docs/ms2_summary.pdf) |
 | MS3 summary | [`docs/ms3_summary.pdf`](docs/ms3_summary.pdf) |
 | Retrain runs | [Actions · retrain](https://github.com/Zayden16/hslu-mlops-hs-26/actions/workflows/retrain.yml) |
-| Live URL | _by MS4_ |
+| Live URL | <https://zayden16.github.io/hslu-mlops-hs-26/> (preview: hourly forecast map) |
 | Video pitch | _by MS4_ |
-| Status | MS3 · capture (Go) and feature build (Python) run hourly on Railway; training runs weekly on GitHub Actions and registers the model in MLflow on Railway; inference and serving are MS4 |
+| Status | MS3 · capture (Go) and feature build (Python) run hourly on Railway; training runs weekly on GitHub Actions and registers the model in MLflow on Railway; a first version of inference and the UI runs hourly on GitHub Actions and Pages |
 
 ## Clone and run
 
@@ -29,7 +29,7 @@ history**, which is why a Go service polls the feed continuously from MS1 onward
 git clone https://github.com/Zayden16/hslu-mlops-hs-26.git
 cd hslu-mlops-hs-26
 uv sync --locked --all-extras        # pinned via uv.lock
-uv run pytest                        # 83 tests (13 need TEST_DATABASE_URL, else skipped)
+uv run pytest                        # 87 tests (13 need TEST_DATABASE_URL, else skipped)
 cp .env.example .env
 ```
 
@@ -62,6 +62,13 @@ uv run skyjam-train --features-parquet features-20261203T162947Z.parquet --no-re
 
 Without `MLFLOW_TRACKING_URI` the run is tracked in a local `./mlruns`. The last line
 replays a training set that an earlier run uploaded to MLflow.
+
+Inference and the page (what the hourly `forecast` workflow runs, same variables):
+
+```bash
+uv run skyjam-predict --out ui/src/data/forecasts.json   # score the newest hour
+cd ui && npm ci && npm run dev                            # Astro page on localhost:4321
+```
 
 Deploying (Railway CLI). Each service must be uploaded from its own root, otherwise
 the root `railway.json` (Python image, cron) is applied to the Go service:
@@ -102,8 +109,8 @@ Rebuild the milestone PDFs (needs pandoc, xelatex, npx): `./docs/build.sh`
 | Ingest | Go service on Railway, hourly (`:00`) | poll 18 ADS-B discs, capture **unfiltered** observations to Postgres `observations` | **running** |
 | Feature | Railway cron `20 * * * *` (Python, root `Dockerfile` + `railway.json`) | raw -> H3 cell-hours -> lags, rolling, neighbour-cell features, 6 h target -> `cell_hourly_features`, audit row in `feature_runs` | **running** |
 | Training | GitHub Actions, Mondays 03:17 UTC + manual (`.github/workflows/retrain.yml`) | freeze one feature build, chronological split, LightGBM vs. two baselines, track in MLflow, register and promote if it earns it | **running** |
-| Inference | hourly batch (Python) | load the Production model, score live cells, write forecasts to Postgres | MS4 |
-| Serving | always on (Go + Astro) | Go JSON API over the forecast table, Astro map frontend | MS4 |
+| Inference | GitHub Actions, hourly at `:35` (`.github/workflows/forecast.yml`) | load `models:/skyjam@production`, build features for the newest captured hour with the training code, score every observed cell, write `forecasts.json` | **running** (preview) |
+| Serving | static Astro page on GitHub Pages, rebuilt with every forecast | map of the 6 h probability per cell, highest-risk cells, model card | **running** (preview); forecast table in Postgres and Go API are MS4 |
 
 **Language split:** Go wherever a process runs continuously in production (capture,
 serving API), Python only where the ML ecosystem is (features, LightGBM training,
@@ -248,9 +255,10 @@ version carries the feature build, the feature version and the commit it was tra
 │   ├── common/          shared code (schema, config, db read path, grid, alerts, code version)
 │   ├── features/        feature pipeline (aggregate, build features, quality gate, write)
 │   ├── training/        training pipeline (split, baselines, evaluate, train and register)
-│   └── inference/       inference pipeline (MS4)
+│   └── inference/       inference pipeline (newest hour -> production model -> forecasts.json)
+├── ui/                  Astro page: forecast map, built from forecasts.json
 ├── tests/               unit tests, run in CI
-├── .github/workflows/   ci.yml (Python + Go against a real Postgres), retrain.yml (weekly training)
+├── .github/workflows/   ci.yml (Python + Go against a real Postgres), retrain.yml (weekly training), forecast.yml (hourly inference + page)
 ├── Dockerfile           (+ services/ingestor/Dockerfile for the Go service)
 ├── railway.json         cron and start command of the features service
 ├── pyproject.toml + uv.lock

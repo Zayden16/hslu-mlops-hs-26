@@ -99,7 +99,7 @@ def _neighbour_state(frame: pd.DataFrame, thin: pd.DataFrame) -> pd.DataFrame:
     return state.merge(thin_count, on=keys, how="outer")
 
 
-def build_features(cells: pd.DataFrame) -> pd.DataFrame:
+def build_features(cells: pd.DataFrame, labelled_only: bool = True) -> pd.DataFrame:
     """Turn per-cell hourly observations into a supervised learning table."""
     if cells.empty:
         return pd.DataFrame()
@@ -190,9 +190,12 @@ def build_features(cells: pd.DataFrame) -> pd.DataFrame:
     # --- Target: the cell state `horizon` hours into the future ---
     frame[TARGET_COLUMN] = grouped[LABEL_COLUMN].shift(-FORECAST_HORIZON_HOURS)
 
-    # Rows without an observed future state cannot be trained on.
-    frame = frame[frame[TARGET_COLUMN].notna()].copy()
-    frame[TARGET_COLUMN] = frame[TARGET_COLUMN].astype(int)
+    # Rows without an observed future state cannot be trained on. Inference
+    # asks for them (`labelled_only=False`): the newest hours are exactly the
+    # rows whose future is not known yet.
+    if labelled_only:
+        frame = frame[frame[TARGET_COLUMN].notna()].copy()
+        frame[TARGET_COLUMN] = frame[TARGET_COLUMN].astype(int)
 
     # The current slot must itself have been observed to be a valid example.
     frame = frame[frame["degraded_share"].notna()].copy()
