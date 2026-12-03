@@ -1,30 +1,130 @@
 ---
 // One static page. `forecasts.json` is written by `skyjam-predict` right
 // before the build, so the page is rebuilt with every forecast and the
-// request path contains no Python and no database.
+// request path contains no Python, no database and no map tiles: the chart
+// is an SVG drawn here, at build time.
+//
+// The look follows what the data is about. The typeface is B612, which
+// Airbus commissioned for cockpit displays, and colour is used the way a
+// navigation display uses it: amber for caution, red for warning, nothing
+// else.
+import "@fontsource/b612/400.css";
+import "@fontsource/b612/700.css";
+import "@fontsource/b612-mono/400.css";
+import "@fontsource/b612-mono/700.css";
+import { geoConicConformal, geoGraticule, geoPath } from "d3-geo";
+import { feature, mesh } from "topojson-client";
+import world from "world-atlas/countries-50m.json";
 import forecast from "../data/forecasts.json";
 
 const REPO = "https://github.com/Zayden16/hslu-mlops-hs-26";
-
-const utc = (iso: string) =>
-  new Date(iso).toLocaleString("en-GB", {
-    timeZone: "UTC",
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  }) + " UTC";
-const percent = (p: number) => `${Math.round(p * 100)} %`;
-const title = (region: string) => region.replaceAll("_", " ");
+const W = 1100;
+const H = 700;
 
 const { model, cells } = forecast;
-const ranked = [...cells].sort((a, b) => b.probability - a.probability);
-const alerts = ranked.filter((c) => c.probability >= model.threshold);
-const onsets = alerts.filter((c) => !c.degraded_now);
+
+// --- Text helpers ---
+const zulu = (iso: string) =>
+  new Date(iso)
+    .toLocaleTimeString("en-GB", { timeZone: "UTC", hour: "2-digit", minute: "2-digit" })
+    .replace(":", "") + "Z";
+const date = (iso: string) =>
+  new Date(iso)
+    .toLocaleDateString("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric" })
+    .toUpperCase();
+const percent = (p: number) => Math.round(p * 100);
+const region = (name: string) =>
+  name.replaceAll("_", " ").replace(/\b(?!of\b)\w/g, (letter) => letter.toUpperCase());
+const position = (lat: number, lon: number) =>
+  `${Math.abs(lat).toFixed(1)}${lat >= 0 ? "N" : "S"} ${Math.abs(lon).toFixed(1).padStart(4, "0")}${lon >= 0 ? "E" : "W"}`;
+
+// --- Three levels instead of a colour ramp, as on an operational display ---
+// "Likely" is the model's alert threshold, chosen on validation data.
+// "Possible" is half of it.
+const POSSIBLE = model.threshold / 2;
+const level = (p: number) => (p >= model.threshold ? "likely" : p >= POSSIBLE ? "possible" : "low");
+
+// --- Chart: a conic projection fitted to the cells that have a forecast ---
+const corners = cells.flatMap((c) => c.boundary.map(([lat, lon]) => [lon, lat]));
+const projection = geoConicConformal()
+  .parallels([38, 62])
+  .rotate([-16, 0])
+  .fitExtent(
+    [
+      [36, 30],
+      [W - 30, H - 36],
+    ],
+    { type: "MultiPoint", coordinates: corners },
+  )
+  .clipExtent([
+    [0, 0],
+    [W, H],
+  ]);
+const path = geoPath(projection).digits(1);
+const land = path(feature(world, world.objects.land));
+const borders = path(mesh(world, world.objects.countries, (a, b) => a !== b));
+const graticule = path(geoGraticule().step([10, 10])());
+const xy = (lat: number, lon: number) => projection([lon, lat]) as [number, number];
+
+// Degree labels where each graticule line enters the frame.
+const inFrame = ([x, y]: [number, number]) => x >= 6 && x <= W - 30 && y >= 12 && y <= H - 6;
+const steps = (from: number, to: number, by: number) =>
+  Array.from({ length: Math.round((to - from) / by) + 1 }, (_, i) => from + i * by);
+const parallels = [40, 50, 60].flatMap((lat) => {
+  const at = steps(-40, 70, 0.25).map((lon) => xy(lat, lon)).find(inFrame);
+  return at ? [{ text: `${lat}N`, at }] : [];
+});
+const meridians = [0, 10, 20, 30, 40].flatMap((lon) => {
+  const at = steps(25, 72, 0.1).map((lat) => xy(lat, lon)).find(inFrame);
+  return at ? [{ text: `${String(lon).padStart(3, "0")}E`, at }] : [];
+});
+
+const CITIES = [
+  ["LONDON", 51.51, -0.13],
+  ["PARIS", 48.86, 2.35],
+  ["MADRID", 40.42, -3.7],
+  ["ROMA", 41.9, 12.5],
+  ["BERLIN", 52.52, 13.4],
+  ["STOCKHOLM", 59.33, 18.07],
+  ["KYIV", 50.45, 30.52],
+  ["ISTANBUL", 41.01, 28.98],
+  ["TBILISI", 41.72, 44.79],
+].map(([name, lat, lon]) => ({ name, at: xy(lat as number, lon as number) }));
+
+// --- Cells: ranked for the table, drawn lowest first so warnings sit on top ---
+const ranked = [...cells]
+  .sort((a, b) => b.probability - a.probability)
+  .map((c, i) => ({
+    ...c,
+    id: i,
+    level: level(c.probability),
+    points: c.boundary.map(([lat, lon]) => xy(lat, lon).map((v) => v.toFixed(1)).join(",")).join(" "),
+    centre: xy(c.lat, c.lon),
+    outlook: c.degraded_now
+      ? c.probability >= model.threshold
+        ? "stays degraded"
+        : "clears"
+      : c.probability >= model.threshold
+        ? "onset"
+        : "stays clean",
+  }));
+const drawOrder = [...ranked].reverse();
+const likely = ranked.filter((c) => c.level === "likely");
+const onsets = likely.filter((c) => !c.degraded_now);
+const listed = ranked.filter((c) => c.level !== "low");
+
 const scores = [
-  { name: "This model", value: model.test_pr_auc.model },
-  { name: "Climatology", value: model.test_pr_auc.climatology },
-  { name: "Persistence", value: model.test_pr_auc.persistence },
+  ["This model", model.test_pr_auc.model],
+  ["Climatology", model.test_pr_auc.climatology],
+  ["Persistence", model.test_pr_auc.persistence],
+] as const;
+
+const pipeline = [
+  ["Capture", "Go service, Railway", "hourly at :00", "18 ADS-B discs, raw rows to Postgres"],
+  ["Features", "Python cron, Railway", "hourly at :20", model.feature_version],
+  ["Training", "GitHub Actions", "weekly, or by hand", "LightGBM against two baselines"],
+  ["Registry", "MLflow, Railway", `version ${model.version}`, `models:/${model.name}@${model.alias}`],
+  ["Forecast", "GitHub Actions, Pages", "hourly at :35", "this page"],
 ];
 ---
 
@@ -33,7 +133,8 @@ const scores = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>skyjam · GNSS interference forecast</title>
+    <meta name="color-scheme" content="dark" />
+    <title>skyjam · GNSS interference outlook</title>
     <meta
       name="description"
       content="Where over Europe aircraft are likely to report degraded GPS integrity six hours from now."
@@ -41,239 +142,465 @@ const scores = [
   </head>
   <body>
     <header>
-      <h1>skyjam</h1>
-      <p class="lead">
-        Where aircraft over Europe are likely to report degraded GPS integrity{" "}
-        <strong>{forecast.horizon_hours} hours from now</strong>.
+      <p class="bulletin">
+        <a href={REPO}><b>SKYJAM</b></a>
+        <span>GNSS INTERFERENCE OUTLOOK</span>
+        <span>EUROPE</span>
+        <span class="right">{date(forecast.generated_at)}</span>
       </p>
+      <p class="bulletin times">
+        <span>OBSERVED <b>{zulu(forecast.slot)}</b></span>
+        <span>VALID <b>{zulu(forecast.target_slot)}</b></span>
+        <span>ISSUED <b>{zulu(forecast.generated_at)}</b></span>
+        <span class="age" data-issued={forecast.generated_at}></span>
+        <span class="right">MODEL <b>{model.name.toUpperCase()} V{model.version}</b></span>
+      </p>
+      <h1>
+        {likely.length} of {cells.length} airspace cells are likely to report degraded GPS integrity
+        at {zulu(forecast.target_slot).slice(0, 2)}:{zulu(forecast.target_slot).slice(2, 4)} UTC.{" "}
+        {onsets.length > 0 && <span>{onsets.length} of them are still clean now.</span>}
+      </h1>
     </header>
 
-    <section class="facts">
-      <div>
-        <span class="label">Based on aircraft seen at</span>
-        <span class="value">{utc(forecast.slot)}</span>
-      </div>
-      <div>
-        <span class="label">Forecast valid for</span>
-        <span class="value">{utc(forecast.target_slot)}</span>
-      </div>
-      <div>
-        <span class="label">Cells scored</span>
-        <span class="value">{cells.length}</span>
-      </div>
-      <div>
-        <span class="label">Likely degraded</span>
-        <span class="value">{alerts.length}</span>
-        <span class="note">{onsets.length} of them are clean right now</span>
-      </div>
-    </section>
-
-    <div id="map" aria-label="Map of forecast probabilities per airspace cell"></div>
-    <p class="legend">
-      <span>0 %</span><span class="ramp"></span><span>100 %</span>
-      <span class="key"><i class="solid"></i> degraded now</span>
-      <span class="key"><i class="dashed"></i> clean now</span>
-      <span class="hint">Cells without enough traffic in this hour have no forecast.</span>
-    </p>
+    <figure>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Chart of forecast probability per airspace cell">
+        <rect class="sea" width={W} height={H}></rect>
+        <path class="land" d={land}></path>
+        <path class="borders" d={borders}></path>
+        <path class="graticule" d={graticule}></path>
+        <g class="degrees">
+          {parallels.map((l) => <text x="6" y={l.at[1] - 4}>{l.text}</text>)}
+          {meridians.map((l) => <text x={l.at[0] + 4} y={H - 8}>{l.text}</text>)}
+        </g>
+        <g class="cities">
+          {
+            CITIES.map((city) => (
+              <g transform={`translate(${city.at[0].toFixed(1)} ${city.at[1].toFixed(1)})`}>
+                <path d="M-3 0H3M0 -3V3"></path>
+                <text x="6" y="3.5">{city.name}</text>
+              </g>
+            ))
+          }
+        </g>
+        <g class="cells">
+          {
+            drawOrder.map((c) => (
+              <polygon
+                class:list={["cell", c.level, { now: c.degraded_now }]}
+                points={c.points}
+                data-id={c.id}
+                data-tip={`${percent(c.probability)} %  ${region(c.region).toUpperCase()}  ${position(c.lat, c.lon)}|${c.outlook} · now ${percent(c.degraded_share_now)} % of ${c.aircraft_count} aircraft degraded`}
+              />
+            ))
+          }
+        </g>
+        <g class="values">
+          {
+            listed.map((c) => (
+              <text class={c.level} x={c.centre[0].toFixed(1)} y={(c.centre[1] + 4).toFixed(1)}>
+                {percent(c.probability)}
+              </text>
+            ))
+          }
+        </g>
+      </svg>
+      <p class="tip" hidden></p>
+      <figcaption>
+        <span><i class="sw likely"></i>LIKELY, {percent(model.threshold)} % OR MORE</span>
+        <span><i class="sw possible"></i>POSSIBLE, {percent(POSSIBLE)} TO {percent(model.threshold)} %</span>
+        <span><i class="sw low"></i>UNLIKELY</span>
+        <span><i class="sw now"></i>DEGRADED NOW</span>
+        <span class="right">NO OUTLINE: TOO FEW AIRCRAFT THIS HOUR, NO FORECAST</span>
+      </figcaption>
+    </figure>
 
     <main>
       <section>
-        <h2>Highest risk</h2>
-        <table>
+        <h2>Cells at or above {percent(POSSIBLE)} %</h2>
+        <table class="cells-table">
           <thead>
-            <tr><th>Region</th><th>In {forecast.horizon_hours} h</th><th>Now</th><th>Aircraft</th></tr>
+            <tr><th>Region</th><th>Position</th><th>Now</th><th>In {forecast.horizon_hours} h</th><th class="num">P</th></tr>
           </thead>
           <tbody>
             {
-              ranked.slice(0, 10).map((c) => (
-                <tr>
-                  <td>{title(c.region)}</td>
-                  <td class="num">{percent(c.probability)}</td>
+              listed.map((c) => (
+                <tr data-id={c.id}>
+                  <td>{region(c.region)}</td>
+                  <td class="mono">{position(c.lat, c.lon)}</td>
                   <td>
-                    {c.degraded_now ? "degraded" : "clean"} ({percent(c.degraded_share_now)})
+                    {c.degraded_now ? "degraded" : "clean"}
+                    <span class="dim">{percent(c.degraded_share_now)} % of {c.aircraft_count}</span>
                   </td>
-                  <td class="num">{c.aircraft_count}</td>
+                  <td>{c.outlook}</td>
+                  <td class:list={["num", "mono", c.level]}>{percent(c.probability)} %</td>
                 </tr>
               ))
             }
           </tbody>
         </table>
+        <p class="note">
+          Now: share of cruise-level aircraft in the cell that report degraded integrity, and how
+          many aircraft that is based on.
+        </p>
       </section>
 
       <section>
-        <h2>Model in production</h2>
-        <dl>
-          <dt>Registry entry</dt>
-          <dd><code>models:/{model.name}@{model.alias}</code> · version {model.version}</dd>
-          <dt>Trained</dt>
-          <dd>{utc(model.trained_at)}</dd>
-          <dt>Feature build</dt>
-          <dd><code>{model.feature_run_id}</code> ({model.feature_version})</dd>
-          <dt>Code</dt>
-          <dd><a href={`${REPO}/commit/${model.git_sha}`}><code>{model.git_sha.slice(0, 7)}</code></a></dd>
-          <dt>Alert threshold</dt>
-          <dd>{percent(model.threshold)}, chosen on validation data</dd>
-        </dl>
-        <h3>PR-AUC on the held-out test weeks</h3>
-        <ul class="bars">
-          {
-            scores.map((s) => (
-              <li>
-                <span>{s.name}</span>
-                <span class="bar"><i style={`width:${s.value * 100}%`} /></span>
-                <span class="num">{s.value.toFixed(3)}</span>
-              </li>
-            ))
-          }
-        </ul>
+        <h2>Model</h2>
+        <table>
+          <tbody>
+            <tr><th>Registry</th><td class="mono">models:/{model.name}@{model.alias}, version {model.version}</td></tr>
+            <tr><th>Trained</th><td class="mono">{date(model.trained_at)} {zulu(model.trained_at)}</td></tr>
+            <tr><th>Training rows</th><td class="mono">{model.feature_run_id}</td></tr>
+            <tr><th>Features</th><td class="mono">{model.feature_version}</td></tr>
+            <tr>
+              <th>Code</th>
+              <td class="mono"><a href={`${REPO}/commit/${model.git_sha}`}>{model.git_sha.slice(0, 7)}</a></td>
+            </tr>
+            <tr><th>Alert threshold</th><td class="mono">{percent(model.threshold)} %, set on validation data</td></tr>
+          </tbody>
+        </table>
+
+        <h2>Against the baselines</h2>
+        <table>
+          <thead>
+            <tr><th>PR-AUC, two held-out weeks</th><th class="num">Score</th></tr>
+          </thead>
+          <tbody>
+            {
+              scores.map(([name, value]) => (
+                <tr>
+                  <td>{name}</td>
+                  <td class="num mono">{value.toFixed(3)}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+        <p class="note">
+          Persistence assumes a cell stays as it is. Climatology assumes it does what it usually
+          does at that hour. A model is registered only if it beats both.
+        </p>
       </section>
     </main>
+
+    <section>
+      <h2>Pipeline</h2>
+      <table>
+        <thead>
+          <tr><th>Stage</th><th>Runs on</th><th>Schedule</th><th>Output</th></tr>
+        </thead>
+        <tbody>
+          {
+            pipeline.map(([stage, where, when, output]) => (
+              <tr>
+                <td>{stage}</td>
+                <td>{where}</td>
+                <td>{when}</td>
+                <td class="mono">{output}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </section>
 
     <footer>
       <p>
         A cell is an H3 hexagon of about 180 km. It counts as degraded when at least 30 % of its
-        cruise-level aircraft broadcast a navigation integrity category below 7. Data:{" "}
-        <a href="https://adsb.lol">adsb.lol</a>, captured hourly.
+        cruise-level aircraft broadcast a navigation integrity category below 7. Not for
+        navigation.
       </p>
       <p>
-        Page built {utc(forecast.generated_at)} · <a href={REPO}>code</a> ·{" "}
+        Data <a href="https://adsb.lol">adsb.lol</a> · chart Natural Earth ·{" "}
+        <a href={REPO}>code</a> ·{" "}
         <a href={`${REPO}/actions/workflows/forecast.yml`}>forecast runs</a> ·{" "}
-        <a href={`${REPO}/actions/workflows/retrain.yml`}>retrain runs</a>
+        <a href={`${REPO}/actions/workflows/retrain.yml`}>retrain runs</a> · student project, HSLU
+        Machine Learning Operations, autumn 2026
       </p>
     </footer>
 
-    <script type="application/json" id="forecast" set:html={JSON.stringify(cells)} />
     <script>
-      import L from "leaflet";
-      import "leaflet/dist/leaflet.css";
+      const figure = document.querySelector("figure");
+      const tip = figure.querySelector(".tip");
+      const byId = (selector) =>
+        new Map([...document.querySelectorAll(selector)].map((el) => [el.dataset.id, el]));
+      const shapes = byId(".cell");
+      const rows = byId(".cells-table tbody tr");
+      // Pointing at a cell or at its table row marks both.
+      const mark = (id, on) => {
+        shapes.get(id)?.classList.toggle("marked", on);
+        rows.get(id)?.classList.toggle("marked", on);
+      };
 
-      const cells = JSON.parse(document.getElementById("forecast").textContent);
-      // Green for unlikely, red for likely; the same ramp as the legend.
-      const colour = (p) => `hsl(${150 * (1 - p)} 70% 42%)`;
+      for (const [id, cell] of shapes) {
+        cell.addEventListener("pointerenter", () => {
+          mark(id, true);
+          const [head, detail] = cell.dataset.tip.split("|");
+          tip.replaceChildren(
+            Object.assign(document.createElement("b"), { textContent: head }),
+            document.createTextNode(detail),
+          );
+          tip.hidden = false;
+        });
+        cell.addEventListener("pointermove", (event) => {
+          const box = figure.getBoundingClientRect();
+          const x = event.clientX - box.left;
+          tip.style.left = `${x}px`;
+          tip.style.top = `${event.clientY - box.top}px`;
+          tip.classList.toggle("flip", x > box.width - 320);
+        });
+        cell.addEventListener("pointerleave", () => {
+          mark(id, false);
+          tip.hidden = true;
+        });
+      }
+      for (const [id, row] of rows) {
+        row.addEventListener("pointerenter", () => mark(id, true));
+        row.addEventListener("pointerleave", () => mark(id, false));
+      }
 
-      // Quarter zoom steps, so the whole capture area fits whatever the width.
-      const map = L.map("map", { scrollWheelZoom: false, zoomSnap: 0.25 });
-      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution:
-          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-        maxZoom: 8,
-      }).addTo(map);
-
-      const hexagons = cells.map((cell) =>
-        L.polygon(cell.boundary, {
-          color: colour(cell.probability),
-          weight: cell.degraded_now ? 2.5 : 1,
-          dashArray: cell.degraded_now ? null : "4 4",
-          fillColor: colour(cell.probability),
-          fillOpacity: 0.15 + 0.55 * cell.probability,
-        }).bindTooltip(
-          `<strong>${Math.round(cell.probability * 100)} %</strong> in 6 h<br>` +
-            `${cell.region.replaceAll("_", " ")}<br>` +
-            `now ${cell.degraded_now ? "degraded" : "clean"}, ${cell.aircraft_count} aircraft`,
-          { sticky: true },
-        ),
-      );
-      const layer = L.featureGroup(hexagons).addTo(map);
-      map.fitBounds(layer.getBounds(), { padding: [10, 10] });
+      // The page is static, so its age is worked out in the browser.
+      const age = document.querySelector(".age");
+      const minutes = Math.round((Date.now() - new Date(age.dataset.issued)) / 60000);
+      age.textContent =
+        minutes < 60 ? `${minutes} MIN AGO` : `${Math.floor(minutes / 60)} H ${minutes % 60} MIN AGO`;
+      age.classList.toggle("late", minutes > 150);
     </script>
   </body>
 </html>
 
 <style is:global>
   :root {
-    --ink: #17202a;
-    --muted: #5d6d7e;
-    --line: #d9dee3;
-    --accent: #1f4e79;
-    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --bg: #0e0f0f;
+    --ink: #deded6;
+    --dim: #8b8d86;
+    --rule: #2c2e2c;
+    --land: #222524;
+    --coast: #62665f;
+    --amber: #f0a81c;
+    --red: #e4482e;
+    font-family: "B612", sans-serif;
+    font-size: 15px;
     color: var(--ink);
+    background: var(--bg);
+  }
+  * {
+    box-sizing: border-box;
   }
   body {
     margin: 0 auto;
-    padding: 1.5rem 1.25rem 3rem;
-    max-width: 68rem;
-    line-height: 1.45;
-  }
-  h1 {
-    margin: 0;
-    font-size: 2rem;
-    color: var(--accent);
-  }
-  h2 {
-    font-size: 1.1rem;
-    margin: 0 0 0.6rem;
-    color: var(--accent);
-  }
-  h3 {
-    font-size: 0.9rem;
-    margin: 1.2rem 0 0.5rem;
+    padding: 1.5rem 1.5rem 4rem;
+    max-width: 1148px;
+    line-height: 1.5;
   }
   a {
-    color: var(--accent);
+    color: inherit;
+    text-underline-offset: 0.2em;
+    text-decoration-color: var(--dim);
   }
-  code {
-    font-size: 0.85em;
+  a:hover {
+    text-decoration-color: var(--ink);
   }
-  .lead {
-    margin: 0.2rem 0 1.2rem;
-    font-size: 1.1rem;
-    color: var(--muted);
+  /* The monospaced cut is for the bulletin lines and the chart labels only:
+     its full-width punctuation reads badly in decimals and identifiers. */
+  .bulletin {
+    font-family: "B612 Mono", monospace;
   }
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-    gap: 0.75rem;
-    margin-bottom: 1rem;
+  td {
+    font-variant-numeric: tabular-nums;
   }
-  .facts div {
-    border: 1px solid var(--line);
-    border-radius: 0.5rem;
-    padding: 0.6rem 0.8rem;
-  }
-  .label,
+  .dim,
   .note {
-    display: block;
-    font-size: 0.78rem;
-    color: var(--muted);
+    color: var(--dim);
   }
-  .value {
-    font-size: 1.25rem;
-    font-weight: 600;
+  .right {
+    margin-left: auto;
   }
-  #map {
-    height: 34rem;
-    border: 1px solid var(--line);
-    border-radius: 0.5rem;
-  }
-  .legend {
+
+  /* --- Bulletin header --- */
+  .bulletin {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem 0.9rem;
-    margin: 0.5rem 0 1.75rem;
+    gap: 0.2rem 1.75rem;
+    margin: 0;
+    padding: 0.55rem 0;
+    border-top: 1px solid var(--rule);
     font-size: 0.8rem;
-    color: var(--muted);
+    letter-spacing: 0.04em;
+    color: var(--dim);
   }
-  .ramp {
-    width: 9rem;
-    height: 0.6rem;
-    border-radius: 0.3rem;
-    background: linear-gradient(to right, hsl(150 70% 42%), hsl(75 70% 42%), hsl(0 70% 42%));
+  .bulletin:first-child {
+    border-top: 2px solid var(--ink);
   }
-  .key i {
+  .bulletin b {
+    color: var(--ink);
+  }
+  .bulletin a {
+    text-decoration: none;
+  }
+  .times {
+    border-bottom: 1px solid var(--rule);
+  }
+  .age.late {
+    color: var(--amber);
+  }
+  h1 {
+    margin: 2.5rem 0 2rem;
+    max-width: 46rem;
+    font-size: clamp(1.5rem, 3vw, 2.1rem);
+    font-weight: 400;
+    line-height: 1.3;
+  }
+  h1 span {
+    color: var(--amber);
+  }
+
+  /* --- Chart --- */
+  figure {
+    position: relative;
+    margin: 0;
+    border: 1px solid var(--rule);
+  }
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .sea {
+    fill: var(--bg);
+  }
+  .land {
+    fill: var(--land);
+    stroke: var(--coast);
+    stroke-width: 0.8;
+  }
+  .borders {
+    fill: none;
+    stroke: var(--coast);
+    stroke-width: 0.5;
+    stroke-dasharray: 2 3;
+  }
+  .graticule {
+    fill: none;
+    stroke: #ffffff1f;
+    stroke-width: 0.5;
+  }
+  svg text {
+    font-family: "B612 Mono", monospace;
+  }
+  .degrees text {
+    fill: #6a6c67;
+    font-size: 9.5px;
+  }
+  .cities path {
+    stroke: #6a6c67;
+    stroke-width: 0.8;
+  }
+  .cities text {
+    fill: #7b7d77;
+    font-size: 9.5px;
+    letter-spacing: 0.06em;
+  }
+  .cell {
+    fill: transparent;
+    stroke: #5c5f5a;
+    stroke-width: 0.7;
+    stroke-linejoin: round;
+  }
+  .cell.possible {
+    fill: #f0a81c1f;
+    stroke: var(--amber);
+    stroke-width: 1.1;
+  }
+  .cell.likely {
+    fill: #e4482ecc;
+    stroke: var(--red);
+    stroke-width: 1.1;
+  }
+  .cell.now {
+    stroke: var(--ink);
+    stroke-width: 2;
+  }
+  .cell.marked {
+    stroke: #fff;
+    stroke-width: 2.6;
+  }
+  .values {
+    pointer-events: none;
+  }
+  .values text {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-anchor: middle;
+    fill: var(--amber);
+  }
+  .values .likely {
+    fill: #fff;
+  }
+  .tip {
+    position: absolute;
+    margin: 0;
+    padding: 0.5rem 0.65rem;
+    width: max-content;
+    max-width: 19rem;
+    transform: translate(14px, 14px);
+    background: var(--bg);
+    border: 1px solid var(--ink);
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: var(--dim);
+    pointer-events: none;
+  }
+  .tip.flip {
+    transform: translate(calc(-100% - 14px), 14px);
+  }
+  .tip b {
+    display: block;
+    color: var(--ink);
+    white-space: pre;
+  }
+  figcaption {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 1.75rem;
+    padding: 0.6rem 0.8rem;
+    border-top: 1px solid var(--rule);
+    font-size: 0.7rem;
+    letter-spacing: 0.04em;
+    color: var(--dim);
+  }
+  .sw {
     display: inline-block;
-    width: 1.4rem;
-    margin-right: 0.3rem;
-    vertical-align: middle;
-    border-top: 2.5px solid var(--muted);
+    width: 0.85rem;
+    height: 0.85rem;
+    margin-right: 0.45rem;
+    vertical-align: -0.15rem;
+    border: 1px solid #5c5f5a;
   }
-  .key i.dashed {
-    border-top: 1.5px dashed var(--muted);
+  .sw.possible {
+    border-color: var(--amber);
+    background: #f0a81c1f;
   }
+  .sw.likely {
+    border-color: var(--red);
+    background: #e4482ecc;
+  }
+  .sw.now {
+    border: 2px solid var(--ink);
+  }
+
+  /* --- Tables --- */
   main {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
-    gap: 2rem;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    gap: 0 3rem;
+  }
+  h2 {
+    margin: 2.75rem 0 0;
+    padding-bottom: 0.5rem;
+    border-bottom: 2px solid var(--ink);
+    font-size: 0.95rem;
+    font-weight: 700;
   }
   table {
     width: 100%;
@@ -282,67 +609,69 @@ const scores = [
   }
   th,
   td {
+    padding: 0.45rem 1rem 0.45rem 0;
+    border-bottom: 1px solid var(--rule);
     text-align: left;
-    padding: 0.35rem 0.5rem 0.35rem 0;
-    border-bottom: 1px solid var(--line);
+    vertical-align: baseline;
   }
   th {
-    font-size: 0.78rem;
-    font-weight: 600;
-    color: var(--muted);
+    font-size: 0.7rem;
+    font-weight: 400;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--dim);
+    white-space: nowrap;
   }
-  td:first-child {
-    text-transform: capitalize;
+  td:last-child,
+  th:last-child {
+    padding-right: 0;
+  }
+  .mono {
+    font-size: 0.86rem;
+    overflow-wrap: anywhere;
+  }
+  td .dim {
+    margin-left: 0.5rem;
+    font-size: 0.8rem;
   }
   .num {
     text-align: right;
-    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
-  dl {
-    display: grid;
-    grid-template-columns: max-content 1fr;
-    gap: 0.3rem 1rem;
-    margin: 0;
-    font-size: 0.9rem;
+  td.likely {
+    color: var(--red);
+    font-weight: 700;
   }
-  dt {
-    color: var(--muted);
+  td.possible {
+    color: var(--amber);
   }
-  dd {
-    margin: 0;
+  tr.marked td {
+    background: #ffffff0d;
   }
-  .bars {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    font-size: 0.9rem;
-  }
-  .bars li {
-    display: grid;
-    grid-template-columns: 6.5rem 1fr 3rem;
-    align-items: center;
-    gap: 0.6rem;
-    margin-bottom: 0.3rem;
-  }
-  .bar {
-    height: 0.6rem;
-    background: #edf0f2;
-    border-radius: 0.3rem;
-  }
-  .bar i {
-    display: block;
-    height: 100%;
-    border-radius: 0.3rem;
-    background: var(--muted);
-  }
-  .bars li:first-child .bar i {
-    background: var(--accent);
-  }
-  footer {
-    margin-top: 2.5rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--line);
+  .note {
+    margin: 0.75rem 0 0;
+    max-width: 34rem;
     font-size: 0.8rem;
-    color: var(--muted);
+  }
+
+  footer {
+    margin-top: 3.5rem;
+    padding-top: 0.9rem;
+    border-top: 1px solid var(--rule);
+    font-size: 0.8rem;
+    color: var(--dim);
+  }
+  footer p {
+    margin: 0 0 0.4rem;
+    max-width: 50rem;
+  }
+
+  @media (max-width: 56rem) {
+    main {
+      grid-template-columns: 1fr;
+    }
+    .right {
+      margin-left: 0;
+    }
   }
 </style>
