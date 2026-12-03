@@ -96,6 +96,11 @@ whether a cell is degraded 6 hours later. \emph{Persistence} says the cell stays
   MLflow 3.16 client sent every metric twice to the 3.3 server. Fixed in \code{7cb684d}. All MS3
   code landed on the deadline day, so the workflow has only run by manual dispatch. The first
   scheduled run is due on Monday 07.12.
+\item \textbf{A first look at MS4.} \code{skyjam-predict} loads \code{models:/skyjam@production},
+  builds the features of the newest captured hour with the code that builds the training table,
+  and scores every observed cell. The workflow \code{.github/workflows/forecast.yml} runs it every
+  hour and rebuilds a static Astro page with a map: \url{https://zayden16.github.io/hslu-mlops-hs-26/}.
+  It is a preview. The forecasts are not stored yet, so nothing checks later how they turned out.
 \item \textbf{Look first at:} \code{src/skyjam/training/train.py}, \code{tests/test_training.py},
   the retrain run pages under \emph{Actions} (metrics, regions, lineage, feature builds), and the
   README section \emph{Training pipeline}.
@@ -151,11 +156,11 @@ part between 97 and 837. The thin hours are 18 to 03 UTC, mostly because little 
 night. The afternoon hours are not thin enough to drop (3\,723 test rows), and the model is in
 fact better there than in the other hours.
 
-\textbf{E5 · Deploy MLflow.} \st{Partly} Deployed on Railway since 26.11.: an MLflow 3.3 server,
-behind Caddy with basic auth. Two things differ from my MS2 text: the backend is a separate
-Postgres service, not a second database, and artifacts are in MinIO (S3) on a volume. Training
-registers the model there. The inference pipeline is MS4, but the path it will use,
-\code{models:/skyjam@production}, is loaded in \code{tests/test_training.py}.
+\textbf{E5 · Deploy MLflow.} \st{Changed} (\code{5474a3e}, \code{cd28e89}) Deployed on Railway
+since 26.11.: an MLflow 3.3 server, behind Caddy with basic auth. Two things differ from my MS2
+text: the backend is a separate Postgres service, not a second database, and artifacts are in
+MinIO (S3) on a volume. Training registers the model there, and the hourly forecast job loads
+\code{models:/skyjam@production} from it (\code{src/skyjam/inference/predict.py}), not a local file.
 
 \textbf{E6 · Trim the README.} \st{Changed} The four sections that repeated course text are
 removed. The README now has a training and a model registry section instead.
