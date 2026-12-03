@@ -79,7 +79,7 @@ LGBM_PARAMS: dict[str, object] = {
 }
 EARLY_STOPPING_ROUNDS = 100
 
-# Slices shown in the run summary; all slices are logged to MLflow.
+# Slices shown first in the run summary; the regions follow in a second table.
 HEADLINE_SLICES = ("overall", "transitions", "clean_now", "afternoon", "other_hours")
 
 
@@ -220,7 +220,7 @@ def _markdown_table(frame: pd.DataFrame) -> str:
 def _summary(
     snapshot: Snapshot, split: Split, metrics: pd.DataFrame, reason: str, run_id: str
 ) -> str:
-    headline = metrics[metrics["slice"].isin(HEADLINE_SLICES)]
+    is_headline = metrics["slice"].isin(HEADLINE_SLICES)
     lineage = pd.DataFrame(sorted(snapshot.lineage.items()), columns=["key", "value"])
     named = {"train": split.train, "validation": split.val, "test": split.test}
     parts = pd.DataFrame(
@@ -237,7 +237,11 @@ def _summary(
             f"## skyjam training run `{run_id}`",
             f"**Decision:** {reason}",
             "### Test metrics",
-            _markdown_table(headline),
+            _markdown_table(metrics[is_headline]),
+            "### Test metrics by region",
+            _markdown_table(metrics[~is_headline]),
+            "### Labelled rows per UTC hour of the day",
+            _markdown_table(rows_per_hour(split)),
             "### Split",
             _markdown_table(parts),
             "### Training set lineage",
