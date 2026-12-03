@@ -61,6 +61,9 @@
 {\color{hslu}\large skyjam: Forecasting GNSS Interference over European Airspace\par}
 \vspace{0.8ex}
 {\footnotesize\color{muted} Yazdan Musa · MLOps HS26 · MS3 Training Pipeline · \url{\repo}\par}
+\vspace{0.3ex}
+{\footnotesize\textbf{Live forecast page, open to everyone:}
+\url{https://zayden16.github.io/hslu-mlops-hs-26/}\par}
 \vspace{0.8ex}
 {\color{hslu}\hrule height 1pt}
 \vspace{1.6ex}
@@ -140,16 +143,20 @@ Secrets.
   The first scheduled run is due on Monday 07.12.
 \end{itemize}
 
-\point{A first look at MS4}
+\point{The forecast is already online}
+Anyone can open \url{https://zayden16.github.io/hslu-mlops-hs-26/} and see the current 6\,h
+forecast on a chart, with the model version behind it. No login is needed.
+
 \code{skyjam-predict} loads \code{models:/skyjam@production}, builds the features of the newest
 captured hour with the code that builds the training table, and scores every observed cell.
-\code{.github/workflows/forecast.yml} runs it every hour and rebuilds a static Astro page with a
-chart: \url{https://zayden16.github.io/hslu-mlops-hs-26/}
+\code{.github/workflows/forecast.yml} runs it every hour and rebuilds the page.
 
-It is a preview. The forecasts are not stored yet, so nothing checks later how they turned out.
+It is a first look at MS4. The forecasts are not stored yet, so nothing checks later how they
+turned out.
 
 \point{Look first at}
 \begin{itemize}[itemsep=0.3ex]
+\item the live forecast page (link above)
 \item \code{src/skyjam/training/train.py}
 \item \code{tests/test_training.py}
 \item the retrain run pages under \emph{Actions}: metrics, regions, lineage, feature builds
