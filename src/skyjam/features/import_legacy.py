@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 
 from skyjam.common.db import get_engine
 from skyjam.common.schema import SLOT_MINUTES
@@ -92,7 +93,7 @@ def to_observations(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def import_rows(engine, rows: pd.DataFrame) -> int:
+def import_rows(engine: Engine, rows: pd.DataFrame) -> int:
     """Insert rows, skipping any that already exist."""
     if rows.empty:
         return 0

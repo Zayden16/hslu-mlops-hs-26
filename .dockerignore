@@ -3,6 +3,8 @@ data/
 .git/
 .github/
 ilias-dump/
+Course Documents/
+Project/
 notebooks/
 tests/
 docs/
