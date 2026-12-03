@@ -50,7 +50,7 @@
 \newcommand{\changed}{\badge{ok}{CHANGED}}
 \newcommand{\partly}{\badge{warn}{PARTLY}}
 \newcommand{\entry}[4]{%
-  \par\addvspace{1.8ex}%
+  \par\addvspace{1.3ex}%
   {\bfseries\color{hslu}#1\enspace#2}\par\nopagebreak
   {\footnotesize #3\enspace{\color{muted}#4}}\par\nopagebreak}
 
@@ -100,7 +100,8 @@ the untouched test part, and logs everything to MLflow.
 
 The workflow \code{.github/workflows/retrain.yml} runs it every Monday 03:17 UTC and on demand.
 Its first green run (Actions run \code{47152037080}, 03.12.) registered \code{skyjam} version 1
-with the alias \code{production}.
+with the alias \code{production}. A second run (\code{47157813609}) scored the same on the same
+rows, so by the rule below version 2 took over the alias.
 
 \point{The model must earn its place}
 It is registered only if its test PR-AUC beats persistence \emph{and} climatology. The alias
@@ -166,7 +167,7 @@ No peer review reached me in this round, so these are the editors' points E1 to 
 \RaggedRight
 
 \entry{E1}{Freeze the training set}{\changed}{\code{b616902}, \code{5474a3e}}
-I did both options.
+I did both options:
 \begin{itemize}[itemsep=0.5ex]
 \item Every training run uploads the exact rows it used to MLflow as
   \code{training_set/<feature_run_id>.parquet}, with a sha256 of the file.
@@ -184,8 +185,8 @@ deploy the commit comes from a variable I set by hand.
 \code{feature_runs} holds 607 builds from 08.11. 12:37 to 03.12. 16:30 UTC. All succeeded, and
 each of the 605 hours in that span has one.
 
-Every training run prints the newest builds on its public Actions page, so this can be checked
-without Railway access. The three newest at the time of writing:
+Every training run prints the newest builds on its public Actions page. The newest at the time
+of writing:
 
 \vspace{0.5ex}
 {\footnotesize
@@ -195,36 +196,50 @@ run\_id & features & code\_sha \\
 \midrule
 \code{features-20261203T162947Z} & v3 & \code{20365da} \\
 \code{features-20261203T162448Z} & v2 & not recorded yet \\
-\code{features-20261203T152540Z} & v2 & not recorded yet \\
 \bottomrule
 \end{tabular}}
 \vspace{0.5ex}
 
-For training, the run history is the workflow's page on GitHub.
+Railway's execution history (API) also lists a cron run for every hour of that span. For
+training, the run history is the workflow's page on GitHub.
 
-\entry{E3}{Build the monitoring you listed}{\partly}{\code{f2e1f65}}
-Done one day after the MS2 commit: the feature cron alerts through ntfy when the newest captured
-hour is more than 2\,h old, and when a feature build fails or crashes. The ingestor alerts on a
-degraded sweep.
-
-Not yet: reading \code{x-ratelimit-remaining}. Hourly sweeps use 432 of the 500 daily requests,
-and I did not want to redeploy the capture service on a deadline day.
-
-Since 28.10., 875 of 881 hours have data. I have not yet looked into the six empty ones (11.11.
-and 17.11.).
+\entry{E3}{Build the monitoring you listed}{\changed}{\code{f2e1f65}, \code{52d5791}}
+\begin{itemize}[itemsep=0.5ex]
+\item \textbf{Stale capture.} The feature cron alerts through ntfy when the newest captured
+  hour is more than 2\,h old.
+\item \textbf{Failed build.} A feature build that fails or crashes goes to the same alert. The
+  ingestor alerts on a degraded sweep.
+\item \textbf{Quota.} On a 429 the ingestor reads \code{x-ratelimit-remaining} and
+  \code{x-ratelimit-reset}. Remaining 0 with a reset more than five minutes away ends the sweep
+  at once, instead of retrying for 20 minutes. A burst limit is still retried. Deployed on
+  03.12.; the first sweep after it returned 18 of 18 discs.
+\end{itemize}
+Since 28.10., 875 of 881 hours have data. The six empty ones (11.11. and 17.11.) were outages
+of the feed itself: every request timed out in the TLS handshake.
 
 \entry{E4}{Transitions, regions and the lost afternoons}{\changed}{\code{b616902}, \code{5474a3e}}
 \begin{itemize}[itemsep=0.5ex]
-\item \textbf{Metrics.} The table in section 1 reports PR-AUC overall, on transitions, on
-  currently clean cells and per region, against both baselines. All 18 regions are on the
-  Actions run page and in \code{evaluation/test_metrics.csv} in MLflow.
+\item \textbf{PR-AUC.} The table in section 1 reports it overall, on transitions, on currently
+  clean cells and per region, against both baselines. All 18 regions are on the Actions run
+  page and in \code{evaluation/test_metrics.csv} in MLflow.
+\item \textbf{Recall}, at thresholds chosen on validation data:
+
+  \vspace{0.3ex}
+  {\footnotesize
+  \begin{tabular}{@{}lrrr@{}}
+  \toprule
+  Test slice & Model & Pers. & Clim. \\
+  \midrule
+  Overall & 0.522 & 0.371 & 0.527 \\
+  Transitions only (onsets) & 0.380 & 0.000 & 0.392 \\
+  \bottomrule
+  \end{tabular}}
 \item \textbf{Thin neighbours.} Their count is now the feature \code{nbr_thin_count}, with
   tests. Its gain is small: rank 32 of 40 features.
-\item \textbf{Rows per hour of the day.} Training has between 1\,095 (19 UTC) and 3\,199
-  (07 UTC) labelled rows per hour, the test part between 97 and 837. The thin hours are 18 to
-  03 UTC, mostly because little traffic flies at night.
-\item \textbf{Afternoons.} They are not thin enough to drop (3\,723 test rows), and the model
-  is in fact better there than in the other hours.
+\item \textbf{Rows per hour of the day} are in the table at the bottom of this page. The thin
+  hours are 18 to 03 UTC, mostly because little traffic flies at night.
+\item \textbf{Afternoons} are not thin (3\,723 test rows), and the model is better there than
+  in the other hours.
 \end{itemize}
 
 \entry{E5}{Deploy MLflow}{\changed}{\code{5474a3e}, \code{cd28e89}}
@@ -232,21 +247,34 @@ Deployed on Railway since 26.11.: an MLflow 3.3 server behind Caddy with basic a
 registers the model there, and the hourly forecast job loads \code{models:/skyjam@production}
 from it (\code{src/skyjam/inference/predict.py}), not a local file.
 
-Two things differ from my MS2 text: the backend is a separate Postgres service, not a second
-database, and artifacts are in MinIO (S3) on a volume.
+Different from my MS2 text: the backend is a separate Postgres service, and artifacts are in
+MinIO (S3) on a volume.
 
 \entry{E6}{Trim the README}{\changed}{\code{2bb8d0f}}
 The four sections that repeated course text are removed. The README now has a training and a
 model registry section instead.
 
 \entry{E7}{Summary PDF cut off}{\changed}{this document}
-File names break at slashes and dots. I checked the build log for overfull lines and looked at
-both pages.
+File names now break at slashes and dots, and the build log has no overfull lines.
 
 \entry{E8}{Type hints}{\changed}{\code{20365da}}
-All 56 functions in \code{src/skyjam} have full type hints. The last one missing was
-\code{import_rows}. Test functions stay untyped.
+All 56 functions in \code{src/skyjam} are fully typed. Test functions stay untyped.
 
 \end{multicols}
+
+\vspace{1ex}
+{\footnotesize\textbf{Labelled rows per UTC hour of the day (E4)}, training and test part of
+feature build \code{features-20261203T162947Z}.}
+
+\vspace{0.6ex}
+{\scriptsize\setlength{\tabcolsep}{2.9pt}
+\begin{tabular}{@{}l*{24}{r}@{}}
+\toprule
+Hour & 00 & 01 & 02 & 03 & 04 & 05 & 06 & 07 & 08 & 09 & 10 & 11 & 12 & 13 & 14 & 15 & 16 & 17 & 18 & 19 & 20 & 21 & 22 & 23 \\
+\midrule
+Train & 1660 & 1368 & 1545 & 1952 & 2426 & 2872 & 3170 & 3199 & 2796 & 2714 & 2633 & 2660 & 2719 & 2772 & 2592 & 2341 & 2256 & 1828 & 1335 & 1095 & 1174 & 1460 & 1816 & 1692 \\
+Test & 214 & 111 & 127 & 173 & 308 & 422 & 702 & 793 & 808 & 837 & 812 & 749 & 738 & 773 & 756 & 703 & 645 & 456 & 238 & 97 & 118 & 145 & 276 & 289 \\
+\bottomrule
+\end{tabular}}
 
 \end{document}
