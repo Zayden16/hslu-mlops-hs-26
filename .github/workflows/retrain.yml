@@ -1,0 +1,69 @@
+name: retrain
+
+# Auto-retrain trigger. Runs the same `skyjam-train` entry point as a local
+# run, against the feature store and the MLflow server on Railway.
+#
+# Capture runs on Railway because a dropped hourly sweep is lost for good.
+# Retraining is different: a dropped weekly trigger only means the production
+# model is a week older, the run can be started by hand, and the run history
+# on GitHub is public, which Railway's cron history is not.
+on:
+  schedule:
+    # Mondays 03:17 UTC. Not on the hour, where GitHub delays the most runs.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      max_slot:
+        description: "Newest slot_start to train on (ISO 8601). Empty: all history."
+        required: false
+        type: string
+      register:
+        description: "Register the model and move the production alias if it earns it"
+        required: false
+        type: boolean
+        default: true
+
+# Two runs at once would race for the production alias.
+concurrency:
+  group: retrain
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Read-only role on the feature store; MLflow sits behind basic auth.
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+      MLFLOW_EXPERIMENT_NAME: skyjam
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install project
+        run: uv sync --locked --extra training
+
+      # Without the secrets MLflow would quietly write to a local ./mlruns and
+      # the run would look green while registering nothing.
+      - name: Check secrets
+        run: |
+          test -n "$DATABASE_URL" || { echo "secret DATABASE_URL is not set"; exit 1; }
+          test -n "$MLFLOW_TRACKING_URI" || { echo "secret MLFLOW_TRACKING_URI is not set"; exit 1; }
+
+      - name: Train, evaluate, register
+        env:
+          MAX_SLOT: ${{ inputs.max_slot }}
+          REGISTER: ${{ inputs.register }}
+        run: |
+          args=()
+          if [ -n "$MAX_SLOT" ]; then args+=(--max-slot "$MAX_SLOT"); fi
+          if [ "$REGISTER" = "false" ]; then args+=(--no-register); fi
+          uv run --no-sync skyjam-train "${args[@]}"

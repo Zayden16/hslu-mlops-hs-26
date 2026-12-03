@@ -390,6 +390,30 @@ def run(
     )
 
 
+def feature_build_history(shown: int = 12) -> str:
+    """Excerpt of `feature_runs` as Markdown.
+
+    Railway has no public cron history (MS2 review E2). Printing the newest
+    builds into every training run shows on the public Actions page that the
+    hourly feature cron is running, and with which commit.
+    """
+    from skyjam.common.db import get_engine, read_feature_runs
+
+    runs = read_feature_runs(get_engine(), limit=168)
+    week_ago = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=168)
+    recent = int((pd.to_datetime(runs["built_at"], utc=True) > week_ago).sum())
+    columns = ["run_id", "status", "last_slot", "raw_last_slot", "labelled_rows",
+               "feature_version", "code_sha"]
+    return "\n\n".join(
+        [
+            "### Feature store builds",
+            f"{recent} builds in the last 168 hours (one per hour is expected). "
+            f"Newest {shown}:",
+            _markdown_table(runs[columns].head(shown).astype(str)),
+        ]
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train, evaluate and register the model.")
     parser.add_argument(
@@ -415,13 +439,16 @@ def main() -> None:
 
     snapshot = load_snapshot(args.features_parquet, args.max_slot)
     result = run(snapshot, experiment=args.experiment, register=not args.no_register)
-    print(result.summary)
+    summary = result.summary
+    if not args.features_parquet:
+        summary += "\n\n" + feature_build_history()
+    print(summary)
     # GitHub Actions shows this file on the run page, which makes the result
     # of every scheduled retrain readable without access to MLflow.
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if step_summary:
         with open(step_summary, "a") as handle:
-            handle.write(result.summary + "\n")
+            handle.write(summary + "\n")
 
 
 if __name__ == "__main__":
