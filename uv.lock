@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'win32'",
@@ -1996,8 +1996,8 @@ ui = [
 [package.metadata]
 requires-dist = [
     { name = "h3", specifier = ">=4.1.0" },
-    { name = "lightgbm", marker = "extra == 'training'", specifier = ">=4.3.0" },
-    { name = "mlflow", marker = "extra == 'training'", specifier = ">=2.14.0" },
+    { name = "lightgbm", marker = "extra == 'training'", specifier = ">=4.7.0" },
+    { name = "mlflow", marker = "extra == 'training'", specifier = ">=3.3.0" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "pandas", specifier = ">=2.2.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2.0" },
