@@ -222,7 +222,7 @@ feature build `features-20261203T162947Z`, test part 19.11. to 03.12.), PR-AUC:
 | Afternoon, 14 to 23 UTC | 3 723 | 314 | **0.704** | 0.377 | 0.679 |
 | Other hours | 7 567 | 322 | **0.618** | 0.299 | 0.577 |
 
-The model beats persistence by 0.37 overall (the proposal asked for 0.10). Climatology
+The model beats persistence by 0.36 overall (the proposal asked for 0.10). Climatology
 is the harder baseline and is still ahead on the transitions-only slice. A local run
 and the GitHub Actions run on the same feature build give the same numbers.
 
